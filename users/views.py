@@ -1,14 +1,19 @@
 from datetime import timedelta
+import json
 
 from django.contrib.auth import login
+from django.contrib.auth import views as auth_views
 from django.shortcuts import render, redirect, reverse
 from django.contrib.auth import get_user_model
-from django.http import Http404
+from django.http import Http404, JsonResponse
 from django.utils import timezone
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, user_passes_test
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.utils.translation import gettext as _
 from django.utils import translation
+from django.views.decorators.http import require_POST
+from django.shortcuts import get_object_or_404
 
 from bugsink.app_settings import get_settings, CB_ANYBODY
 from bugsink.decorators import atomic_for_request_method
@@ -16,12 +21,161 @@ from bugsink.middleware import get_chosen_language
 from bugsink.utils import is_safe_next_url
 
 from .forms import (
-    UserCreationForm, ResendConfirmationForm, RequestPasswordResetForm, SetPasswordForm, PreferencesForm, UserEditForm)
+    AuthenticationForm,
+    UserCreationForm,
+    ResendConfirmationForm,
+    RequestPasswordResetForm,
+    SetPasswordForm,
+    PreferencesForm,
+    UserEditForm,
+)
 from .models import EmailVerification
 from .tasks import send_confirm_email, send_reset_email
+from .models import Web3Address, Web3LoginChallenge
+from .web3 import (
+    admin_uses_web3,
+    can_remove_web3_address,
+    create_challenge,
+    normalize_web3_address,
+    password_login_allowed,
+    verify_challenge_signature,
+)
 
 
 User = get_user_model()
+
+
+def web3_username(chain, normalized_address):
+    return f"web3:{chain}:{normalized_address}"
+
+
+class BugsinkLoginView(auth_views.LoginView):
+    template_name = "bugsink/login.html"
+    authentication_form = AuthenticationForm
+
+    def dispatch(self, request, *args, **kwargs):
+        self.password_login_allowed = password_login_allowed(User)
+        return super().dispatch(request, *args, **kwargs)
+
+    def post(self, request, *args, **kwargs):
+        if not self.password_login_allowed:
+            raise PermissionDenied("Password login is disabled after admin web3 setup")
+        return super().post(request, *args, **kwargs)
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context["password_login_allowed"] = self.password_login_allowed
+        return context
+
+
+def _json_body(request):
+    try:
+        return json.loads(request.body.decode("utf-8"))
+    except json.JSONDecodeError as e:
+        raise ValidationError("Invalid JSON body") from e
+
+
+def _web3_error(message, status=400):
+    return JsonResponse({"ok": False, "error": message}, status=status)
+
+
+@require_POST
+@atomic_for_request_method
+def web3_challenge(request):
+    try:
+        data = _json_body(request)
+    except ValidationError as e:
+        return _web3_error(str(e))
+    purpose = data.get("purpose", Web3LoginChallenge.PURPOSE_LOGIN)
+    if purpose not in [Web3LoginChallenge.PURPOSE_LOGIN, Web3LoginChallenge.PURPOSE_LINK]:
+        return _web3_error("Unknown web3 challenge purpose")
+    if purpose == Web3LoginChallenge.PURPOSE_LINK and not request.user.is_authenticated:
+        return _web3_error("Log in before linking a web3 address", status=403)
+
+    try:
+        challenge = create_challenge(data.get("chain", ""), data.get("address", ""), purpose)
+    except ValidationError as e:
+        return _web3_error(str(e))
+
+    return JsonResponse({
+        "ok": True,
+        "challenge_id": str(challenge.id),
+        "message": challenge.message,
+    })
+
+
+@require_POST
+@atomic_for_request_method
+def web3_verify(request):
+    try:
+        data = _json_body(request)
+    except ValidationError as e:
+        return _web3_error(str(e))
+    try:
+        challenge = Web3LoginChallenge.objects.get(id=data.get("challenge_id"), used_at=None)
+    except (Web3LoginChallenge.DoesNotExist, ValidationError):
+        return _web3_error("Invalid web3 challenge")
+
+    if challenge.expires_at < timezone.now():
+        return _web3_error("Expired web3 challenge")
+
+    if not verify_challenge_signature(challenge, data.get("signature", "")):
+        return _web3_error("Invalid web3 signature", status=403)
+
+    try:
+        chain, normalized_address = normalize_web3_address(challenge.chain, challenge.normalized_address)
+        web3_address = Web3Address.objects.get(chain=chain, normalized_address=normalized_address, is_allowed=True)
+    except (ValidationError, Web3Address.DoesNotExist):
+        return _web3_error("This web3 address is not allowed", status=403)
+
+    if challenge.purpose == Web3LoginChallenge.PURPOSE_LINK:
+        if not request.user.is_authenticated:
+            return _web3_error("Log in before linking a web3 address", status=403)
+        if web3_address.user_id is not None and web3_address.user_id != request.user.id:
+            return _web3_error("This web3 address is already linked", status=409)
+
+        web3_address.user = request.user
+        web3_address.address = normalized_address
+        web3_address.save(update_fields=["user", "address", "updated_at"])
+        challenge.used_at = timezone.now()
+        challenge.save(update_fields=["used_at"])
+        return JsonResponse({"ok": True})
+
+    user = web3_address.user
+    if user is None:
+        user = User.objects.create_user(username=web3_username(chain, normalized_address))
+        user.set_unusable_password()
+        user.save(update_fields=["password"])
+        web3_address.user = user
+        web3_address.address = normalized_address
+        web3_address.save(update_fields=["user", "address", "updated_at"])
+
+    if not user.is_active:
+        return _web3_error("This user is inactive", status=403)
+
+    challenge.used_at = timezone.now()
+    challenge.save(update_fields=["used_at"])
+    next_url = data.get("next") or reverse("home")
+    if not is_safe_next_url(next_url, request):
+        next_url = reverse("home")
+
+    login(request, user, backend="django.contrib.auth.backends.ModelBackend")
+    return JsonResponse({"ok": True, "redirect_url": next_url})
+
+
+@require_POST
+@atomic_for_request_method
+@login_required
+def remove_web3_address(request, address_id):
+    address = get_object_or_404(Web3Address, id=address_id, user=request.user)
+    if not can_remove_web3_address(request.user, address):
+        messages.error(request, _("You cannot remove your last usable web3 login address."))
+        return redirect("preferences")
+
+    address.user = None
+    address.save(update_fields=["user", "updated_at"])
+    messages.success(request, _("Removed web3 login address."))
+    return redirect("preferences")
 
 
 @atomic_for_request_method
@@ -198,6 +352,9 @@ def reset_password(request, token=None):
         raise Http404("Invalid or expired token")
 
     user = verification.user
+    if admin_uses_web3(user):
+        raise Http404("Password reset is disabled for this account.")
+
     next_url = request.POST.get("next", request.GET.get("next", reverse("home")))
 
     if not is_safe_next_url(next_url, request):
@@ -244,8 +401,14 @@ def preferences(request):
     else:
         form = PreferencesForm(instance=user)
 
+    web3_addresses = list(user.web3_addresses.all().order_by("chain", "address"))
+
     return render(request, 'users/preferences.html', {
         'form': form,
+        'web3_addresses': web3_addresses,
+        'removable_web3_address_ids': [
+            address.id for address in web3_addresses if can_remove_web3_address(user, address)
+        ],
     })
 
 

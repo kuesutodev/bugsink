@@ -28,24 +28,108 @@
                 {% endif %}
             {% endif %}
 
-            <form method="post" action="{% url 'login' %}">
-                {% csrf_token %}
+            <div id="web3-login-error" class="hidden mb-4 text-red-500 dark:text-red-400"></div>
+            {% csrf_token %}
 
-                {% tailwind_formfield_implicit form.username %}
-                {% tailwind_formfield_implicit form.password %}
-
-                <input type="hidden" name="next" value="{{ next }}">
-                <button class="bg-slate-800 font-medium p-2 md:p-4 text-white uppercase w-full">{% translate "Login" %}</button>
-
-            </form>
-
-            <div class="mt-4">
-                <a href="{% url 'request_reset_password' %}" class="text-slate-800 dark:text-slate-100">{% translate "Forgot password?" %}</a>
-                {% if registration_enabled %}<a href="{% url 'signup' %}" class="float-right text-slate-800 dark:text-slate-100">{% translate "Create an account" %}</a>{% endif %}
+            <div class="space-y-3">
+                <button type="button" data-web3-login="evm" class="bg-slate-800 font-medium mb-4 p-2 md:p-4 text-white uppercase w-full">{% translate "Login with EVM wallet" %}</button>
+                <button type="button" data-web3-login="sol" class="bg-slate-800 font-medium mb-4 p-2 md:p-4 text-white uppercase w-full">{% translate "Login with Solana wallet" %}</button>
             </div>
+
+            {% if password_login_allowed %}
+            <div class="my-8 border-t border-slate-200 dark:border-slate-700"></div>
+
+                <form method="post" action="{% url 'login' %}">
+                    {% csrf_token %}
+
+                    {% tailwind_formfield_implicit form.username %}
+                    {% tailwind_formfield_implicit form.password %}
+
+                    <input type="hidden" name="next" value="{{ next }}">
+                    <button class="bg-slate-800 font-medium mb-4 p-2 md:p-4 text-white uppercase w-full">{% translate "Login" %}</button>
+
+                </form>
+
+                <div class="mt-4">
+                    <a href="{% url 'request_reset_password' %}" class="text-slate-800 dark:text-slate-100">{% translate "Forgot password?" %}</a>
+                    {% if registration_enabled %}<a href="{% url 'signup' %}" class="float-right text-slate-800 dark:text-slate-100">{% translate "Create an account" %}</a>{% endif %}
+                </div>
+            {% endif %}
         </div>
 
     </div>
 </div>
+
+<script>
+function getCookie(name) {
+    const value = `; ${document.cookie}`;
+    const parts = value.split(`; ${name}=`);
+    if (parts.length === 2) return parts.pop().split(';').shift();
+}
+
+function bytesToBase64(bytes) {
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary);
+}
+
+function showWeb3Error(message) {
+    const error = document.getElementById("web3-login-error");
+    error.textContent = message;
+    error.classList.remove("hidden");
+}
+
+async function web3Request(url, body) {
+    const response = await fetch(url, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            "X-CSRFToken": getCookie("csrftoken"),
+        },
+        body: JSON.stringify(body),
+    });
+    const data = await response.json();
+    if (!data.ok) throw new Error(data.error || "Web3 login failed");
+    return data;
+}
+
+async function loginWithEvm() {
+    if (!window.ethereum) throw new Error("No EVM wallet found");
+    const accounts = await window.ethereum.request({method: "eth_requestAccounts"});
+    const address = accounts[0];
+    const challenge = await web3Request("{% url 'web3_challenge' %}", {chain: "evm", address, purpose: "login"});
+    const signature = await window.ethereum.request({method: "personal_sign", params: [challenge.message, address]});
+    return web3Request("{% url 'web3_verify' %}", {challenge_id: challenge.challenge_id, signature, next: "{{ next|escapejs }}"});
+}
+
+async function loginWithSol() {
+    const provider = window.solana;
+    if (!provider) throw new Error("No Solana wallet found");
+    const connection = await provider.connect();
+    const address = connection.publicKey.toString();
+    const challenge = await web3Request("{% url 'web3_challenge' %}", {chain: "sol", address, purpose: "login"});
+    const encoded = new TextEncoder().encode(challenge.message);
+    const signed = await provider.signMessage(encoded, "utf8");
+    return web3Request("{% url 'web3_verify' %}", {
+        challenge_id: challenge.challenge_id,
+        signature: bytesToBase64(signed.signature),
+        next: "{{ next|escapejs }}",
+    });
+}
+
+document.querySelectorAll("[data-web3-login]").forEach((button) => {
+    button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+            const result = button.dataset.web3Login === "evm" ? await loginWithEvm() : await loginWithSol();
+            window.location = result.redirect_url || "{% url 'home' %}";
+        } catch (e) {
+            showWeb3Error(e.message);
+        } finally {
+            button.disabled = false;
+        }
+    });
+});
+</script>
 
 {% endblock %}

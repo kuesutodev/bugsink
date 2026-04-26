@@ -1,8 +1,13 @@
 import urllib.parse
 
 from django import forms
+from django.contrib.admin.forms import AdminAuthenticationForm as BaseAdminAuthenticationForm
 from django.urls import reverse
-from django.contrib.auth.forms import UserCreationForm as BaseUserCreationForm, SetPasswordForm as BaseSetPasswordForm
+from django.contrib.auth.forms import (
+    AuthenticationForm as BaseAuthenticationForm,
+    UserCreationForm as BaseUserCreationForm,
+    SetPasswordForm as BaseSetPasswordForm,
+)
 from django.core.validators import EmailValidator
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
@@ -10,6 +15,8 @@ from django.contrib.auth import password_validation
 from django.forms import ModelForm
 from django.utils.html import escape, mark_safe
 from django.utils.translation import gettext_lazy as _
+
+from .web3 import admin_uses_web3
 
 
 TRUE_FALSE_CHOICES = (
@@ -19,6 +26,26 @@ TRUE_FALSE_CHOICES = (
 
 
 User = get_user_model()
+
+
+class AuthenticationForm(BaseAuthenticationForm):
+    def confirm_login_allowed(self, user):
+        super().confirm_login_allowed(user)
+        if admin_uses_web3(user):
+            raise ValidationError(
+                _("This admin account uses web3 login."),
+                code="admin_password_login_disabled",
+            )
+
+
+class AdminAuthenticationForm(BaseAdminAuthenticationForm):
+    def confirm_login_allowed(self, user):
+        super().confirm_login_allowed(user)
+        if admin_uses_web3(user):
+            raise ValidationError(
+                _("This admin account uses web3 login."),
+                code="admin_password_login_disabled",
+            )
 
 
 class UserCreationForm(BaseUserCreationForm):
@@ -120,6 +147,9 @@ class RequestPasswordResetForm(forms.Form):
             # leaking that information in the signup form. At least for now, I'm erring on the side of
             # user-friendliness. see https://news.ycombinator.com/item?id=33718202
             raise ValidationError("This email is not registered.")
+
+        if admin_uses_web3(User.objects.get(username=email)):
+            raise ValidationError("This account uses web3 login.")
 
         return email
 

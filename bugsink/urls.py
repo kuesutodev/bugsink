@@ -12,7 +12,19 @@ from alerts.views import debug_email as debug_alerts_email
 from users.views import debug_email as debug_users_email
 from teams.views import debug_email as debug_teams_email
 from bugsink.app_settings import get_settings
-from users.views import signup, confirm_email, resend_confirmation, request_reset_password, reset_password, preferences
+from users.forms import AdminAuthenticationForm
+from users.views import (
+    BugsinkLoginView,
+    signup,
+    confirm_email,
+    resend_confirmation,
+    request_reset_password,
+    reset_password,
+    preferences,
+    remove_web3_address,
+    web3_challenge,
+    web3_verify,
+)
 from ingest.views import download_envelope
 from files.views import chunk_upload, artifact_bundle_assemble, difs_assemble, api_root, api_catch_all
 from bugsink.decorators import login_exempt
@@ -30,6 +42,7 @@ from .debug_views import csrf_debug
 admin.site.site_header = get_settings().SITE_TITLE
 admin.site.site_title = get_settings().SITE_TITLE
 admin.site.index_title = "Admin"  # everyone calls this the "admin" anyway. Let's set the title accordingly.
+admin.site.login_form = AdminAuthenticationForm
 
 
 api_router = routers.DefaultRouter()
@@ -52,10 +65,13 @@ urlpatterns = [
     path("accounts/request-reset-password/", request_reset_password, name="request_reset_password"),
     path("accounts/reset-password/<str:token>/", reset_password, name="reset_password"),
 
-    path("accounts/login/", auth_views.LoginView.as_view(template_name="bugsink/login.html"), name="login"),
+    path("accounts/login/", BugsinkLoginView.as_view(), name="login"),
     path("accounts/logout/", auth_views.LogoutView.as_view(template_name="users/logged_out.html"), name="logout"),
 
     path("accounts/preferences/", preferences, name="preferences"),
+    path("accounts/web3/challenge/", web3_challenge, name="web3_challenge"),
+    path("accounts/web3/verify/", web3_verify, name="web3_verify"),
+    path("accounts/web3/<int:address_id>/remove/", remove_web3_address, name="remove_web3_address"),
 
     # many user-related views are directly exposed above (/accounts/), the rest is here:
     path("users/", include("users.urls")),

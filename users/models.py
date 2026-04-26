@@ -1,4 +1,5 @@
 import secrets
+import uuid
 
 from django.db import models
 from django.contrib.auth.models import AbstractUser
@@ -61,3 +62,55 @@ class EmailVerification(models.Model):
 
     def __str__(self):
         return f"{self.user} ({self.email})"
+
+
+class Web3Address(models.Model):
+    CHAIN_EVM = "evm"
+    CHAIN_SOL = "sol"
+    CHAIN_CHOICES = [
+        (CHAIN_EVM, "EVM"),
+        (CHAIN_SOL, "Solana"),
+    ]
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="web3_addresses",
+    )
+    chain = models.CharField(max_length=10, choices=CHAIN_CHOICES)
+    address = models.CharField(max_length=128)
+    normalized_address = models.CharField(max_length=128)
+    is_allowed = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = (("chain", "normalized_address"),)
+
+    def __str__(self):
+        return f"{self.chain}:{self.address}"
+
+
+class Web3LoginChallenge(models.Model):
+    PURPOSE_LOGIN = "login"
+    PURPOSE_LINK = "link"
+    PURPOSE_CHOICES = [
+        (PURPOSE_LOGIN, "Login"),
+        (PURPOSE_LINK, "Link account"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    chain = models.CharField(max_length=10, choices=Web3Address.CHAIN_CHOICES)
+    address = models.CharField(max_length=128)
+    normalized_address = models.CharField(max_length=128)
+    purpose = models.CharField(max_length=10, choices=PURPOSE_CHOICES)
+    nonce = models.CharField(max_length=64, default=secrets.token_urlsafe)
+    message = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return f"{self.purpose} {self.chain}:{self.address}"
