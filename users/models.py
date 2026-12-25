@@ -88,6 +88,7 @@ class User(AbstractUser):
         self.projectmembership_set.all().delete()
         self.emailverification_set.all().delete()
         self.auth_tokens.filter(is_user_bound=True).delete()
+        self.web3_addresses.update(is_allowed=False, user=None)
 
 
 class EmailVerification(models.Model):

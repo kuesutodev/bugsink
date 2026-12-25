@@ -13,13 +13,17 @@ from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 
 from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import make_password
 from django.core.exceptions import ValidationError
+from django.db.models import Q
 from django.utils import timezone
-from django.utils.crypto import constant_time_compare
 
+from bsmain.models import AuthToken
 from bugsink.transaction import immediate_atomic
 
 from .models import Web3Address, Web3LoginChallenge
+from django.utils.crypto import constant_time_compare
 
 
 def normalize_web3_address(chain, address):
@@ -107,6 +111,29 @@ def sync_web3_allowlist(path=None):
                 Web3Address.objects.filter(pk__in=to_update_pks).update(is_allowed=True)
             if to_create:
                 Web3Address.objects.bulk_create(to_create)
+
+        user_model = get_user_model()
+        revoked_users = list(
+            user_model.objects.filter(web3_addresses__isnull=False)
+            .exclude(web3_addresses__is_allowed=True)
+            .distinct()
+        )
+        if revoked_users:
+            now = timezone.now()
+            revoked_ids = []
+            for user in revoked_users:
+                revoked_ids.append(user.pk)
+                if not user.has_usable_password():
+                    user.password = make_password(None)
+            unusable_pw_users = [u for u in revoked_users if not u.has_usable_password()]
+            if unusable_pw_users:
+                user_model.objects.bulk_update(unusable_pw_users, ["password"])
+            AuthToken.objects.filter(
+                is_user_bound=True,
+                user_id__in=revoked_ids,
+            ).filter(
+                Q(expires_at__isnull=True) | Q(expires_at__gt=now)
+            ).update(expires_at=now)
 
     return len(seen)
 

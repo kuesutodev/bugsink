@@ -203,8 +203,13 @@ def web3_verify(request):
 
         user = web3_address.user
         if user is None:
-            user = User(username=web3_username(chain, normalized_address), password=unusable_password_hash)
-            user.save()
+            username = web3_username(chain, normalized_address)
+            user = User.objects.filter(username=username).first()
+            if user is None:
+                user = User(username=username, password=unusable_password_hash)
+                user.save()
+            elif not user.is_active or user.is_deactivated:
+                return _web3_error("This user is inactive", status=403)
             web3_address.user = user
             web3_address.address = normalized_address
             web3_address.save(update_fields=["user", "address", "updated_at"])

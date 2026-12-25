@@ -722,3 +722,49 @@ class Web3AuthTestCase(TransactionTestCase):
             {"challenge_id": link_challenge["challenge_id"], "signature": link_sig.signature.hex()},
         )
         self.assertEqual(403, cross_user.status_code)
+
+    def test_allowlist_revocation_invalidates_sessions_and_tokens_and_deactivation_unlinks_wallets(self):
+        other_evm = Account.create()
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+            f.write(f"{self.evm_account.address}\n{other_evm.address}\n")
+            f.flush()
+            sync_web3_allowlist(f.name)
+
+            self.client.get(reverse("login"))
+            challenge = self._post_json(
+                reverse("web3_challenge"),
+                {"chain": "evm", "address": self.evm_account.address, "purpose": "login"},
+            ).json()
+            sig = self.evm_account.sign_message(encode_defunct(text=challenge["message"]))
+            verify_resp = self._post_json(
+                reverse("web3_verify"),
+                {"challenge_id": challenge["challenge_id"], "signature": sig.signature.hex()},
+            )
+            self.assertEqual(200, verify_resp.status_code)
+            web3_user = User.objects.get(pk=self.client.session["_auth_user_id"])
+            token = AuthToken.objects.create(user=web3_user, is_user_bound=True, projects_read=True)
+
+            # Session and API token both work before allowlist removal.
+            self.assertEqual(200, self.client.get(reverse("preferences")).status_code)
+            api_before = self.client.get(
+                "/api/canonical/0/projects/", HTTP_AUTHORIZATION=f"Bearer {token.token}"
+            )
+            self.assertEqual(200, api_before.status_code)
+
+            # Remove self.evm_account from allowlist.txt and re-sync.
+            f.seek(0)
+            f.truncate()
+            f.write(f"{other_evm.address}\n")
+            f.flush()
+            sync_web3_allowlist(f.name)
+
+        # Active browser session and user-bound API token are immediately invalidated.
+        self.assertEqual(302, self.client.get(reverse("preferences")).status_code)
+        api_after = self.client.get(
+            "/api/canonical/0/projects/", HTTP_AUTHORIZATION=f"Bearer {token.token}"
+        )
+        self.assertEqual(401, api_after.status_code)
+
+        # Deactivating a Web3 user detaches linked Web3Address records.
+        web3_user.deactivate()
+        self.assertIsNone(Web3Address.objects.get(normalized_address=self.evm_account.address).user_id)
