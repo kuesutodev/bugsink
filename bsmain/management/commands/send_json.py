@@ -1,7 +1,7 @@
 import os
 import io
 import uuid
-import brotli
+import brotli_rs as brotli
 
 import time
 import json
@@ -12,6 +12,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.conf import settings
 
 from compat.dsn import get_store_url, get_envelope_url, get_header_value
+from bugsink.app_settings import get_settings
 from bugsink.streams import compress_with_zlib, WBITS_PARAM_FOR_GZIP, WBITS_PARAM_FOR_DEFLATE
 from bugsink.utils import nc_rnd
 
@@ -22,7 +23,12 @@ class Command(BaseCommand):
     help = "Send raw events to a sentry-compatible server; events can be sources from the filesystem or your DB."
 
     def add_arguments(self, parser):
-        parser.add_argument("--dsn")
+        parser.add_argument("--dsn",
+        help="""The DSN to send events to. If not provided, SENTRY_DSN environment variable will be used. Examples:
+
+https://4cdff0be2c444c3887871f2ac6daacdf@dogfood.bugsink.com/13
+https://ec5673add0f05b15884dd1df2c2fd175@o4506173836623872.ingest.us.sentry.io/4512010927472640
+""")
         parser.add_argument("--valid-only", action="store_true")
         parser.add_argument("--fresh-id", action="store_true")
         parser.add_argument("--fresh-timestamp", action="store_true")
@@ -31,6 +37,7 @@ class Command(BaseCommand):
         parser.add_argument("--compress", action="store", choices=["gzip", "deflate", "br"], default=None)
         parser.add_argument("--use-store-api", action="store_true", help="Use (deprecated) /api/<id>/store/")
         parser.add_argument("--chunked-encoding", action="store_true")
+        parser.add_argument("--respect-limits", action="store_true", help="Use client-side size-limit checks")
         parser.add_argument(
             "--x-forwarded-for", action="store",
             help="Set the X-Forwarded-For header to test whether your setup is properly ignoring it")
@@ -132,6 +139,14 @@ class Command(BaseCommand):
         if options["valid_only"] and not self.is_valid(data, identifier):
             return False
 
+        data_bytes = json.dumps(data, separators=(",", ":")).encode("utf-8")
+
+        # For now this only checks the event item size; we'll add other limit checks as needed.
+        if options["respect_limits"] and len(data_bytes) >= get_settings().MAX_EVENT_SIZE:
+            raise CommandError(
+                "Event JSON is %d bytes, which would hit the %d byte event-size limit" % (
+                    len(data_bytes), get_settings().MAX_EVENT_SIZE))
+
         try:
             headers = {
                 "Content-Type": "application/json",
@@ -141,7 +156,6 @@ class Command(BaseCommand):
             if options["x_forwarded_for"]:
                 headers["X-Forwarded-For"] = options["x_forwarded_for"]
 
-            data_bytes = json.dumps(data).encode("utf-8")
             if use_envelope:
                 event_id = data.get("event_id", uuid.uuid4().hex)
 

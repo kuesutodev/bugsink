@@ -25,6 +25,7 @@ _PORT = os.environ.get("PORT", "8000")
 
 DEFAULTS = {
     "BASE_URL": f"http://localhost:{_PORT}",  # no trailing slash
+    "UPLOAD_BASE_URL": None,  # defaults to BASE_URL; override when upload clients need a different address
     "SITE_TITLE": "Bugsink",  # you can customize this as e.g. "My Bugsink" or "Bugsink for My Company"
 
     # Users, teams, projects
@@ -36,7 +37,7 @@ DEFAULTS = {
 
     "USER_REGISTRATION": CB_MEMBERS,  # who can register new users. default: members, i.e. any user can invite others
     "USER_REGISTRATION_VERIFY_EMAIL": True,
-    "USER_REGISTRATION_VERIFY_EMAIL_EXPIRY": 3 * 24 * 60 * 60,  # 7 days
+    "USER_REGISTRATION_VERIFY_EMAIL_EXPIRY": 3 * 24 * 60 * 60,  # 3 days
 
     # if True, there is only one team, and all projects are in that team
     "SINGLE_TEAM": False,
@@ -56,6 +57,10 @@ DEFAULTS = {
     "MAX_ENVELOPE_COMPRESSED_SIZE": 20 * _MEBIBYTE,
     "MAX_FILE_SIZE": 2 * _GIBIBYTE,
 
+    # CSP violation reports are tiny by design. The spec doesn't pin a number, but real-world reports are <2KiB; we cap
+    # at 64KiB to leave headroom for unusual policies/URIs while still rejecting anything that looks like abuse.
+    "MAX_CSP_REPORT_SIZE": 64 * _KIBIBYTE,
+
     # Bugsink-specific limits:
     # The default values are 1_000, 5_000, 1M respectively; which corresponds to ~6%, ~2.7%, .8% of the total capacity
     # of 50/s (ingestion) on low-grade hardware that I measured.
@@ -67,6 +72,9 @@ DEFAULTS = {
     "MAX_EVENTS_PER_HOUR": 5_000,
     "MAX_EVENTS_PER_MONTH": 1_000_000,
 
+    # Sending more than 1 email per minute sustained is self-spam territory, and should require explicit configuration.
+    # Extra benefit of this default: it avoids hogging Snappea workers accidentally.
+    "MAX_EMAILS_PER_HOUR": 60,
     "MAX_EMAILS_PER_MONTH": None,  # None means "no limit"; for non-None values, the quota is per calendar month
 
     "MAX_RETENTION_PER_PROJECT_EVENT_COUNT": None,  # None means "no limit"
@@ -75,8 +83,15 @@ DEFAULTS = {
     "MAX_STORED_FILE_COUNT": None,  # None means "no max"
     "MAX_STORED_FILE_BYTES": None,  # None means "no max"
 
+    # Max decompressed size of a single source file in a source bundle.
+    "MAX_SOURCE_CONTEXT_FILE_SIZE": 10 * _MEBIBYTE,
+
     # I don't think Sentry specifies this one, but we do: given the spec 8KiB should be enough by an order of magnitude.
     "MAX_HEADER_SIZE": 8 * _KIBIBYTE,
+
+    # Cap on the number of tags stored per event. Without it, a single event with very many tags becomes ~4x that
+    # many row-writes inside the (single-writer) digest transaction. 100 is well above any realistic event.
+    "MAX_EVENT_TAGS": 100,
 
     # Locations of files & directories:
     # no_bandit_expl: the usage of this path (via get_filename_for_event_id) is protected with `b108_makedirs`
@@ -87,7 +102,6 @@ DEFAULTS = {
     # Security:
     "MINIMIZE_INFORMATION_EXPOSURE": False,
     "PHONEHOME": True,
-    "USE_ADMIN": False,
     # Webhook outbound policy:
     # * open            : allow by default unless denied
     # * allowlist_only  : deny by default unless allow-matched
@@ -97,7 +111,13 @@ DEFAULTS = {
     "ALERTS_WEBHOOK_DENY_NON_GLOBAL": True,
 
     # Feature flags:
-    "FEATURE_MINIDUMPS": False,  # minidumps are experimental/early-stage and likely a DOS-magnet; disabled by default
+    "FEATURE_BROTLI": True,
+
+    # Private/undocumented extension API:
+    "EXTRA_URLCONF_MODULES": [],
+    "SYSTEM_WARNING_PROVIDERS": [],
+    # Called with (now, usage, (period_name, nr_of_periods, quota_limit))
+    "INSTALLATION_QUOTA_CHECK_HOOK": None,
 }
 
 
@@ -125,6 +145,9 @@ def _sanitize(settings):
 
     if settings["BASE_URL"].endswith("/"):
         settings["BASE_URL"] = settings["BASE_URL"][:-1]
+
+    if settings["UPLOAD_BASE_URL"] and settings["UPLOAD_BASE_URL"].endswith("/"):
+        settings["UPLOAD_BASE_URL"] = settings["UPLOAD_BASE_URL"][:-1]
 
     if settings["SINGLE_USER"]:
         # this is implemented as a "hard imply". Pro: 'it just works' even when configurations are half-baked; con: may

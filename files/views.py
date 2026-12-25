@@ -1,24 +1,32 @@
 import json
 from hashlib import sha1
-from gzip import GzipFile
+from zlib_rust.gzip import GzipFile
 from io import BytesIO
 import logging
+import symalot
 
 from django.http import JsonResponse, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth.decorators import user_passes_test
 from django.http import Http404
+from django.utils import timezone
+from django.utils.http import content_disposition_header
+from rest_framework.exceptions import PermissionDenied
 
 from sentry.assemble import ChunkFileState
 
 from bugsink.app_settings import get_settings
-from bugsink.transaction import durable_atomic, immediate_atomic
+from bugsink.api_capabilities import required_capability
+from bugsink.api_authorization import enforce_project_boundness, enforce_user_boundness_for_project
+from bugsink.authentication import get_token_for_authentication
+from bugsink.transaction import durable_atomic, immediate_atomic, delay_on_commit
+from bugsink.query_checks import ignore_n_plus_one
+from bugsink.utils import assert_
 from bugsink.streams import handle_request_content_encoding, copy_stream_limited, MaxLengthExceeded
-from bsmain.models import AuthToken
+from projects.models import Project
 
-from .models import Chunk, File, FileMetadata
-from .tasks import assemble_artifact_bundle, assemble_file
-from .minidump import extract_dif_metadata
+from .models import ASSEMBLY_ERROR_MAX_AGE, ArtifactBundleAssembly, Chunk, DifAssembly, File
+from .tasks import assemble_artifact_bundle, assemble_dif, create_chunk
 
 logger = logging.getLogger("bugsink.api")
 
@@ -26,19 +34,25 @@ logger = logging.getLogger("bugsink.api")
 _KIBIBYTE = 1024
 _MEBIBYTE = 1024 * _KIBIBYTE
 CHUNK_UPLOAD_SIZE = 2 * _MEBIBYTE
+CHUNKS_PER_REQUEST = 1
+PROJECT_REQUIRED_MESSAGE = (
+    "Starting with Bugsink 2.2.0, sourcemap uploads must name existing Bugsink project slugs. "
+    "Use sentry-cli --project <project-slug>."
+)
 
 
 def get_chunk_upload_settings(request, organization_slug):
-    # Sentry / Sentry-CLI has a whole bunch of logic surrounding URLs, which I do not understand and which presumably
-    # doesn't make it past Bugsink's cost/benefit-analysis. feature-completeness. For now, we just return our own URL
-    # which seems to "just work". If we ever want to go down this path :
+    # Sentry / Sentry-CLI has a whole bunch of logic surrounding URLs. Replicating all of that doesn't make it past
+    # Bugsink's cost/benefit-analysis. We return an absolute URL because some upload clients require it (#612).
+    # UPLOAD_BASE_URL explicitly selects a different address when upload clients cannot reach BASE_URL.
     #
     # https://github.com/getsentry/sentry/pull/7095/files <= upload-url-prefix: introduced, but rationale not explained
     #
     # 2 more starting points for the whole "relative" idea
     # * https://github.com/getsentry/sentry-cli/issues/839
     # * https://github.com/getsentry/sentry/pull/29347
-    url = get_settings().BASE_URL + "/api/0/organizations/" + organization_slug + "/chunk-upload/"
+    base_url = get_settings().UPLOAD_BASE_URL or get_settings().BASE_URL
+    url = base_url + "/api/0/organizations/" + organization_slug + "/chunk-upload/"
 
     return JsonResponse({
         "url": url,
@@ -66,7 +80,7 @@ def get_chunk_upload_settings(request, organization_slug):
         # distinguish between chunkSize and maxRequestSize yet, so I'd rather keep them synced for easier reasoning.
         # Current codebase has been observed to work just fine with it though (tested w/ chunkSize=32 and
         # chunksPerRequest=100 and seeing sentry-cli do a single request with many small chunks).
-        "chunksPerRequest": 1,
+        "chunksPerRequest": CHUNKS_PER_REQUEST,
 
         "hashAlgorithm": "sha1",
         "compression": ["gzip"],
@@ -109,46 +123,103 @@ def get_chunk_upload_settings(request, organization_slug):
     })
 
 
-def requires_auth_token(view_function):
-    # {"error": "..."} (status=401) response is API-compatible; for that to work we need the present function to be a
-    # decorator (so we can return, rather than raise, which plain-Django doesn't support for 401)
+def requires_auth_token(capability, methods):
+    """Require an API token with the given capability for the declared HTTP methods."""
 
-    def first_require_auth_token(request, *args, **kwargs):
-        header_value = request.META.get("HTTP_AUTHORIZATION")
-        if not header_value:
-            return JsonResponse({"error": "Authorization header not found"}, status=401)
+    def decorator(view_function):
+        # Returning {"error": "..."} with status 401 preserves the existing API response shape; plain Django has no
+        # authentication exception which produces that response for us.
+        def first_require_auth_token(request, *args, **kwargs):
+            header_value = request.META.get("HTTP_AUTHORIZATION")
+            if not header_value:
+                return JsonResponse({"error": "Authorization header not found"}, status=401)
 
-        header_values = header_value.split()
+            header_values = header_value.split()
 
-        if len(header_values) != 2:
-            return JsonResponse(
-                {"error": "Expecting 'Authorization: Token abc123...' but got '%s'" % header_value}, status=401)
+            if len(header_values) != 2:
+                return JsonResponse(
+                    {"error": "Expecting 'Authorization: Bearer abc123...' but got '%s'" % header_value}, status=401)
 
-        the_word_bearer, token = header_values
+            the_word_bearer, token = header_values
 
-        if AuthToken.objects.filter(token=token).count() < 1:
-            return JsonResponse({"error": "Invalid token"}, status=401)
+            token = get_token_for_authentication(token)
+            if token is None:
+                return JsonResponse({"error": "Invalid token"}, status=401)
+            if capability not in token.capabilities:
+                return JsonResponse(
+                    {"error": "This token does not have the required capability: %s." % capability}, status=403)
 
-        return view_function(request, *args, **kwargs)
+            # Resource-specific user-bound checks are the responsibility of the view, which receives the token here.
+            request.auth_token = token
+            try:
+                return view_function(request, *args, **kwargs)
+            except PermissionDenied as error:
+                return JsonResponse({"error": error.detail}, status=403)
 
-    first_require_auth_token.__name__ = view_function.__name__
-    return first_require_auth_token
+        first_require_auth_token.__name__ = view_function.__name__
+        view = required_capability(capability, methods=methods)(first_require_auth_token)
+        view._required_capability_enforcer = requires_auth_token  # used in tests only
+        return view
+
+    return decorator
+
+
+def get_artifact_bundle_projects(data):
+    project_slugs = data.get("projects") or []
+    if not isinstance(project_slugs, list):
+        return None, PROJECT_REQUIRED_MESSAGE
+
+    if not project_slugs:
+        return None, PROJECT_REQUIRED_MESSAGE
+
+    projects = list(Project.objects.filter(slug__in=project_slugs, is_deleted=False))
+    projects_by_slug = {project.slug: project for project in projects}
+    unknown_slugs = sorted(set(project_slugs) - set(projects_by_slug))
+    if unknown_slugs:
+        return None, PROJECT_REQUIRED_MESSAGE + " Unknown project(s): %s." % ", ".join(unknown_slugs)
+
+    return [projects_by_slug[slug] for slug in dict.fromkeys(project_slugs)], None
+
+
+def get_and_renew_available_chunk_checksums(checksums):
+    now = timezone.now()
+
+    with immediate_atomic():
+        chunks = Chunk.objects.filter(checksum__in=checksums)
+        available_checksums = set(chunks.values_list("checksum", flat=True))
+        chunks.update(created_at=now)  # mis-abuse created_at as updated_at to avoid adding a field for little gain
+
+    return available_checksums
 
 
 @csrf_exempt
-@requires_auth_token
+@requires_auth_token("debug-files:upload", methods=["GET", "POST"])
 def chunk_upload(request, organization_slug):
     # Bugsink has a single-organization model; we simply ignore organization_slug
-    # NOTE: we don't check against chunkSize, maxRequestSize and chunksPerRequest (yet), we expect the CLI to behave.
+    # Chunks are projectless until assembly, so project boundness is enforced only when a project is supplied there.
+    if request.auth_token.is_user_bound and request.auth_token.is_project_bound:
+        enforce_user_boundness_for_project(
+            request.auth_token,
+            "debug-files:upload",
+            request.auth_token.project,
+        )
 
     if request.method == "GET":
         # a GET at this endpoint returns a dict of settings that the CLI takes into account when uploading
         return get_chunk_upload_settings(request, organization_slug)
 
+    assert_(CHUNKS_PER_REQUEST == 1, "The upload handler processes at most one chunk.")
+    plain_chunks = request.FILES.getlist("file")
+    gzip_chunks = request.FILES.getlist("file_gzip")
+    chunk_count = len(plain_chunks) + len(gzip_chunks)
+    if chunk_count > CHUNKS_PER_REQUEST:
+        return JsonResponse({"error": f"Too many chunks; chunksPerRequest is {CHUNKS_PER_REQUEST}."}, status=413)
+
     # POST: upload (full-size) "chunks" and store them as Chunk objects; file.name whould be the sha1 of the content.
     try:
         # "file" and "file_gzip" are both possible multi-value keys for uploading (with associated semantics each)
-        for chunk in request.FILES.getlist("file"):
+        if plain_chunks:
+            chunk = plain_chunks[0]
             output_stream = BytesIO()
             copy_stream_limited(
                 chunk,
@@ -163,17 +234,10 @@ def chunk_upload(request, organization_slug):
             if sha1(data, usedforsecurity=False).hexdigest() != chunk.name:
                 raise Exception("checksum mismatch")
 
-            # a snug fit around the only DB-writing thing we do here to ensure minimal blocking
-            with immediate_atomic():
-                _, _ = Chunk.objects.get_or_create(
-                    checksum=chunk.name,
-                    defaults={
-                        "size": len(data),
-                        # NOTE: further possible optimization: don't even read the file when already existing
-                        "data": data,
-                    })
+            create_chunk(chunk.name, data)
 
-        for chunk in request.FILES.getlist("file_gzip"):
+        elif gzip_chunks:
+            chunk = gzip_chunks[0]
             output_stream = BytesIO()
             with GzipFile(fileobj=chunk, mode="rb") as gzip_stream:
                 copy_stream_limited(
@@ -187,15 +251,7 @@ def chunk_upload(request, organization_slug):
             if sha1(data, usedforsecurity=False).hexdigest() != chunk.name:
                 raise Exception("checksum mismatch")
 
-            # a snug fit around the only DB-writing thing we do here to ensure minimal blocking
-            with immediate_atomic():
-                _, _ = Chunk.objects.get_or_create(
-                    checksum=chunk.name,
-                    defaults={
-                        "size": len(data),
-                        # NOTE: further possible optimization: don't even read the file when already existing
-                        "data": data,
-                    })
+            create_chunk(chunk.name, data)
     except MaxLengthExceeded as e:
         return JsonResponse({"error": str(e)}, status=413)
 
@@ -203,7 +259,7 @@ def chunk_upload(request, organization_slug):
 
 
 @csrf_exempt  # we're in API context here; this could potentially be pulled up to a higher level though
-@requires_auth_token
+@requires_auth_token("debug-files:upload", methods=["POST"])
 def artifact_bundle_assemble(request, organization_slug):
     # Bugsink has a single-organization model; we simply ignore organization_slug
 
@@ -214,44 +270,94 @@ def artifact_bundle_assemble(request, organization_slug):
     data = json.loads(request.body)
     checksum = data["checksum"]
     chunk_checksums = data["chunks"]
+    projects, error = get_artifact_bundle_projects(data)
+    if error is not None:
+        logger.warning("Rejected artifact bundle: project slug is missing or does not match an existing project.")
+        return JsonResponse({"error": error}, status=400)
+
+    # Deferred per-project authorization queries: K3 in bugsink/query_check_notes.md.
+    with ignore_n_plus_one():
+        for project in projects:
+            enforce_project_boundness(request.auth_token, project)
+            enforce_user_boundness_for_project(request.auth_token, "debug-files:upload", project)
 
     # sentry-cli >= 3.x calls this endpoint before uploading chunks (to learn which ones are missing), then uploads
     # only the missing chunks, and then polls this endpoint again. We must return the actual missing chunks; returning
     # an empty list causes sentry-cli 3.x to skip uploading, and the subsequent assembly fails with a KeyError.
 
-    if File.objects.filter(checksum=checksum).exists():
-        # short-circuit if the file already exists; nothing to do
-        return JsonResponse({"state": ChunkFileState.OK, "missingChunks": []})
-
-    available_checksums = set(
-        Chunk.objects.filter(checksum__in=chunk_checksums).values_list("checksum", flat=True)
-    )
+    available_checksums = get_and_renew_available_chunk_checksums(chunk_checksums)
     missing_chunks = [c for c in chunk_checksums if c not in available_checksums]
     if missing_chunks:
         return JsonResponse({"state": ChunkFileState.NOT_FOUND, "missingChunks": missing_chunks})
 
-    assemble_artifact_bundle.delay(checksum, chunk_checksums)
-    # In the ALWAYS_EAGER setup, we process the bundle inline, so arguably we could return "OK" here too; "CREATED" is
-    # what sentry returns though, so for faithful mimicking it's the safest bet.
-    return JsonResponse({"state": ChunkFileState.CREATED, "missingChunks": []})
+    with immediate_atomic():
+        ArtifactBundleAssembly.objects.filter(
+            project__in=projects, checksum=checksum,
+            state=ChunkFileState.ERROR, error_at__lt=timezone.now() - ASSEMBLY_ERROR_MAX_AGE,
+        ).delete()
+        assemblies = []
+        new_project_ids = []
+        # Deferred per-project assembly lookups: K2 in bugsink/query_check_notes.md.
+        with ignore_n_plus_one():
+            for project in projects:
+                assembly, created = ArtifactBundleAssembly.objects.get_or_create(
+                    project=project,
+                    checksum=checksum,
+                )
+                assemblies.append(assembly)
+                if created:
+                    new_project_ids.append(project.id)
+
+        if new_project_ids:
+            delay_on_commit(assemble_artifact_bundle, checksum, chunk_checksums, new_project_ids)
+
+    if any(assembly.state == ChunkFileState.ERROR for assembly in assemblies):
+        assembly = next(assembly for assembly in assemblies if assembly.state == ChunkFileState.ERROR)
+    elif any(assembly.state == ChunkFileState.CREATED for assembly in assemblies):
+        assembly = next(assembly for assembly in assemblies if assembly.state == ChunkFileState.CREATED)
+    elif any(assembly.state == ChunkFileState.ASSEMBLING for assembly in assemblies):
+        assembly = next(assembly for assembly in assemblies if assembly.state == ChunkFileState.ASSEMBLING)
+    else:
+        assembly = assemblies[0]
+
+    response = {"state": assembly.state, "missingChunks": []}
+    if assembly.detail:
+        response["detail"] = assembly.detail
+    return JsonResponse(response)
 
 
 @csrf_exempt  # we're in API context here; this could potentially be pulled up to a higher level though
-@requires_auth_token
+@requires_auth_token("debug-files:upload", methods=["POST"])
 def difs_assemble(request, organization_slug, project_slug):
-    if not get_settings().FEATURE_MINIDUMPS:
-        return JsonResponse({"detail": "minidumps not enabled"}, status=404)
+    project = Project.objects.filter(slug=project_slug, is_deleted=False).first()
+    if project is None:
+        return JsonResponse({"detail": "Project not found: %s" % project_slug}, status=404)
+    enforce_project_boundness(request.auth_token, project)
+    enforce_user_boundness_for_project(request.auth_token, "debug-files:upload", project)
 
-    # TODO move to tasks.something.delay
-    # TODO think about the right transaction around this
     data = json.loads(request.body)
+    try:
+        # TODO : .get implies "no debug_id", but in that case it's useless
+        debug_ids = {
+            checksum: symalot.normalize_debug_id(info["debug_id"]) if info.get("debug_id") is not None else None
+            for checksum, info in data.items()
+        }
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse({"detail": "Invalid debug ID"}, status=400)
 
     file_checksums = set(data.keys())
 
-    existing_files = {
-        file.checksum: file
-        for file in File.objects.filter(checksum__in=file_checksums)
-    }
+    # Use values_list("checksum") so this existence check doesn't load File.data into memory.
+    existing_files = set(File.objects.filter(checksum__in=file_checksums).values_list("checksum", flat=True))
+    with immediate_atomic():
+        DifAssembly.objects.filter(
+            project=project, checksum__in=file_checksums,
+            state=ChunkFileState.ERROR, error_at__lt=timezone.now() - ASSEMBLY_ERROR_MAX_AGE,
+        ).delete()
+        assemblies = {
+            (assembly.checksum, assembly.debug_id): assembly
+            for assembly in DifAssembly.objects.filter(project=project, checksum__in=file_checksums)
+        }
 
     all_requested_chunks = {
         chunk
@@ -259,59 +365,50 @@ def difs_assemble(request, organization_slug, project_slug):
         for chunk in file_info.get("chunks", [])
     }
 
-    available_chunks = set(
-        Chunk.objects.filter(checksum__in=all_requested_chunks).values_list("checksum", flat=True)
-    )
+    available_chunks = get_and_renew_available_chunk_checksums(all_requested_chunks)
 
     response = {}
 
     for file_checksum, file_info in data.items():
-        if file_checksum in existing_files:
-            response[file_checksum] = {
-                "state": ChunkFileState.OK,
-                "missingChunks": [],
-                # if it is ever needed, we could add something akin to the below, but so far we've not seen client-side
-                # actually using this; let's add it on-demand.
-                # "dif": json_repr_with_key_info_about(existing_files[file_checksum]),
-            }
-            continue
-
+        debug_id = debug_ids[file_checksum]
+        assembly = assemblies.get((file_checksum, debug_id))
         file_chunks = file_info.get("chunks", [])
 
-        # the sentry-cli sends an empty "chunks" list when just polling for file existence; since we already handled the
-        # case of existing files above, we can simply return NOT_FOUND here.
-        if not file_chunks:
-            response[file_checksum] = {
-                "state": ChunkFileState.NOT_FOUND,
-                "missingChunks": [],
-            }
-            continue
+        if assembly is None and file_checksum not in existing_files:
 
-        missing_chunks = [c for c in file_chunks if c not in available_chunks]
-        if missing_chunks:
-            response[file_checksum] = {
-                "state": ChunkFileState.NOT_FOUND,
-                "missingChunks": missing_chunks,
-            }
-            continue
+            # the sentry-cli sends an empty "chunks" list when just polling for file existence; since we already handled
+            # the case of existing files above, we can simply return NOT_FOUND here.
+            if not file_chunks:
+                response[file_checksum] = {
+                    "state": ChunkFileState.NOT_FOUND,
+                    "missingChunks": [],
+                }
+                continue
 
-        file, _ = assemble_file(file_checksum, file_chunks, filename=file_info["name"])
+            missing_chunks = [c for c in file_chunks if c not in available_chunks]
+            if missing_chunks:
+                response[file_checksum] = {
+                    "state": ChunkFileState.NOT_FOUND,
+                    "missingChunks": missing_chunks,
+                }
+                continue
 
-        symbolic_metadata = extract_dif_metadata(file.get_raw_data())
-
-        FileMetadata.objects.get_or_create(
-            debug_id=file_info.get("debug_id"),  # TODO : .get implies "no debug_id", but in that case it's useless
-            file_type=symbolic_metadata["kind"],  # NOTE: symbolic's kind goes into file_type...
-            defaults={
-                "file": file,
-                "data": "{}",  # this is the "catch all" field but I don't think we have anything in this case.
-            }
-        )
+        if assembly is None:
+            # If a post-commit .delay() raises, later callbacks in that commit are skipped.
+            # Commit per file so those skipped calls can't leave other files marked as assembling.
+            with immediate_atomic():
+                with ignore_n_plus_one():
+                    assembly, created = DifAssembly.objects.get_or_create(
+                        project=project, checksum=file_checksum, debug_id=debug_id)
+                if created:
+                    delay_on_commit(assemble_dif, assembly.pk, file_chunks, file_info["name"])
 
         response[file_checksum] = {
-            "state": ChunkFileState.OK,
+            "state": assembly.state,
             "missingChunks": [],
         }
+        if assembly.detail:
+            response[file_checksum]["detail"] = assembly.detail
 
     return JsonResponse(response)
 
@@ -321,7 +418,7 @@ def difs_assemble(request, organization_slug, project_slug):
 def download_file(request, checksum):
     file = File.objects.get(checksum=checksum)
     response = HttpResponse(file.get_raw_data(), content_type="application/octet-stream")
-    response["Content-Disposition"] = f"attachment; filename={file.filename}"
+    response["Content-Disposition"] = content_disposition_header(as_attachment=True, filename=file.filename)
     return response
 
 
@@ -363,17 +460,20 @@ def api_catch_all(request, subpath):
 
     content_type = request.META.get("CONTENT_TYPE", "")
     if content_type == "application/x-www-form-urlencoded" or content_type.startswith("multipart/form-data"):
-        if request.POST:
-            lines.append(f"  POST:   {request.POST.dict()}")
-        if request.FILES:
-            lines.append(f"  FILES:  {[f.name for f in request.FILES.values()]}")
+        try:
+            if request.POST:
+                lines.append(f"  POST:   {request.POST.dict()}")
+            if request.FILES:
+                lines.append(f"  FILES:  {[f.name for f in request.FILES.values()]}")
+        except MaxLengthExceeded as e:
+            return JsonResponse({"detail": str(e)}, status=413)
 
     else:
+        shown_pretty = False
         body = request.read(MAX_API_CATCH_ALL_SIZE)
         decoded = body.decode("utf-8", errors="replace").strip()
 
         if content_type == "application/json":
-            shown_pretty = False
             try:
                 parsed = json.loads(decoded)
                 pretty = json.dumps(parsed, indent=2)
@@ -392,7 +492,7 @@ def api_catch_all(request, subpath):
 
 
 @csrf_exempt
-@requires_auth_token
+@requires_auth_token("debug-files:upload", methods=["GET"])
 def api_root(request):
     # the results of this endpoint mimick what Sentry does for the GET on the /api/0/ path; we simply did a request on
     # their endpoint and hardcoded the result below.

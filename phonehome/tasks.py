@@ -2,15 +2,18 @@ import platform
 import logging
 import requests
 import json
+from urllib.parse import urlsplit
+from semver import Version
 
 from django.conf import settings
 from django.utils import timezone
 from django.contrib.auth import get_user_model
 from django.db import connection
 
-from bugsink.transaction import durable_atomic, immediate_atomic
+from bugsink.transaction import durable_atomic, immediate_atomic, assert_outside_immediate_atomic
 from bugsink.version import __version__
 from bugsink.app_settings import get_settings
+from bugsink.query_checks import ignore_n_plus_one
 
 from snappea.decorators import shared_task
 from snappea.settings import get_settings as get_snappea_settings
@@ -18,7 +21,7 @@ from snappea.settings import get_settings as get_snappea_settings
 from projects.models import Project
 from teams.models import Team
 
-from .models import Installation, OutboundMessage
+from .models import Installation, OutboundMessage, RemoteMessage, RemoteMessagePart
 
 
 logger = logging.getLogger("bugsink.phonehome")
@@ -26,32 +29,23 @@ logger = logging.getLogger("bugsink.phonehome")
 
 User = get_user_model()
 
-INTERVAL = 60 * 60  # phone-home once an hour
 
 
 @shared_task
 def send_if_due():
+    from .utils import phone_home_is_due
+
     # considered: not sending if DEBUG=True. But why? Expectation is: I'm the sole user of that setting. Better send
     # also, to keep symmetry, and indirectly check whether my own phone-home still works.
     if not get_settings().PHONEHOME:
         return
 
-    # Note on attempted_at / sent_at distinction: attempted_at is when we first tried to send the message, and sent_at
-    # is when we actually sent it. This allows us to try only once an hour, as well as track whether sending succeeded.
-    not_due_qs = OutboundMessage.objects.filter(
-        attempted_at__gte=timezone.now() - timezone.timedelta(seconds=INTERVAL)).exists()
-
     with durable_atomic():
-        # We check twice to see if there's any work: once in a simple read-only transaction (which doesn't block), and
-        # (below) then again in the durable transaction (which can block) to actually ensure no 2 processes
-        # simultaneously start the process of sending the message. This incurs the cost of 2 queries in the (less
-        # common) case where the work is due, but it avoids the cost of blocking the whole DB for the (more common) case
-        # where the work is not due.
-        if not_due_qs:
+        if not phone_home_is_due():
             return
 
     with immediate_atomic():
-        if not_due_qs:
+        if not phone_home_is_due():
             return
 
         # TODO: clean up old messages (perhaps older than 1 week)
@@ -61,11 +55,42 @@ def send_if_due():
             message=json.dumps(_make_message_body()),
         )
 
-    if not _send_message(message):
+    response = _send_message(message)
+    if response is None:
         return
+
+    try:
+        remote_messages = _validate_remote_messages(response.json())
+    except (KeyError, TypeError, ValueError) as e:
+        logger.exception("Invalid phonehome response: %s", e)
+        remote_messages = None
 
     with immediate_atomic():
         # a fresh transaction avoids hogging the DB while doing network I/O
+        if remote_messages is not None:
+            RemoteMessage.objects.update(active=False)
+            for position, remote_message in enumerate(remote_messages):
+                # We control these notices, fetched at most hourly; a huge list would be a self-DoS.
+                with ignore_n_plus_one():
+                    stored_message, _ = RemoteMessage.objects.update_or_create(
+                        key=remote_message["id"],
+                        defaults={
+                            "applies_until_version": remote_message["applies_until_version"],
+                            "position": position,
+                            "active": True,
+                        },
+                    )
+                stored_message.parts.all().delete()
+                RemoteMessagePart.objects.bulk_create([
+                    RemoteMessagePart(
+                        message=stored_message,
+                        position=part_position,
+                        text=part["text"],
+                        url=part.get("url", ""),
+                    )
+                    for part_position, part in enumerate(remote_message["parts"])
+                ])
+
         message.sent_at = timezone.now()
         message.save()
 
@@ -118,11 +143,14 @@ def _make_message_body():
 
 
 def _send_message(message):
+    assert_outside_immediate_atomic()
+
     url = "https://www.bugsink.com/phonehome/v1/"
 
     def post(timeout):
         response = requests.post(url, json=json.loads(message.message), timeout=timeout)
         response.raise_for_status()
+        return response
 
     if get_snappea_settings().TASK_ALWAYS_EAGER:
         # Doing a switch on "am I running this in snappea or not" so deep in the code somehow feels wrong, but "if it
@@ -132,13 +160,29 @@ def _send_message(message):
 
         try:
             # 1s max wait time each hour is deemed "OK"; (counterpoint: also would be on your _first_ visit)
-            post(timeout=1)
+            return post(timeout=1)
         except requests.RequestException as e:
             # This is a "soft" failure; we don't want to raise an exception, but we do want to log it.
             logger.exception("Failed to send phonehome message: %s", e)
-            return False
+            return None
 
     else:
-        post(timeout=5)
+        return post(timeout=5)
 
-    return True
+
+def _validate_remote_messages(response):
+    remote_messages = response["messages"]
+    for message in remote_messages:
+        message["id"]
+        if message["applies_until_version"]:
+            Version.parse(message["applies_until_version"])
+
+        for part in message["parts"]:
+            part["text"]
+            if "url" in part:
+                url = part["url"]
+                parsed_url = urlsplit(url) if isinstance(url, str) else None
+                if parsed_url is None or parsed_url.scheme != "https" or not parsed_url.netloc:
+                    raise ValueError("Invalid phonehome message URL")
+
+    return remote_messages

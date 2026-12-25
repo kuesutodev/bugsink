@@ -24,15 +24,17 @@ from django.views import debug
 
 from snappea.settings import get_settings as get_snappea_settings
 
+from bugsink.query_checks import ignore_n_plus_one
 from bugsink.version import __version__
 from bugsink.decorators import login_exempt
 from bugsink.app_settings import get_settings as get_bugsink_settings
 from bugsink.decorators import atomic_for_request_method
+from bugsink.transaction import durable_atomic
 from bugsink.timed_sqlite_backend.base import different_runtime_limit
 from bugsink.utils import is_safe_next_url
 
-from phonehome.tasks import send_if_due
-from phonehome.models import Installation
+from phonehome.utils import phone_home
+from phonehome.models import Installation, RemoteMessage
 
 from ingest.views import BaseIngestAPIView
 from bsmain.models import CachedModelCount
@@ -58,28 +60,15 @@ debug.technical_404_response = cors_for_api_view(debug.technical_404_response)
 debug.technical_500_response = cors_for_api_view(debug.technical_500_response)
 
 
-def _phone_home():
-    # I need a way to cron-like run tasks that works for the setup with and without snappea. With snappea it's straight-
-    # forward (though not part of snappea _yet_). Without snappea, you'd need _some_ location to do a "poor man's cron"
-    # check. Server-start would be the first thing to consider, but how to do this across gunicorn, debugserver, and
-    # possibly even non-standard (for Bugsink) wsgi servers? Better go the "just pick some request to do the check"
-    # route. I've picked "home", because [a] it's assumed to be somewhat regularly visited [b] there's no transaction
-    # logic in it, which leaves space for transaction-logic in the phone-home task itself and [c] some alternatives are
-    # a no-go (ingestion: on a tight budget; login: not visited when a long-lived session is active).
-    #
-    # having chosen the solution for the non-snappea case, I got the crazy idea of using it for the snappea case too,
-    # i.e. just put a .delay() here and let the config choose. Not so crazy though, because [a] saves us from new
-    # features in snappea, [b] we introduce a certain symmetry of measurement between the 2 setups, i.e. the choice of
-    # lazyness does not influence counting and [c] do I really want to get pings for sites where nobody visits home()?
-
-    # NOTE: each time this function is called, it will schedule a new task, even when the task would quickly return
-    # (nothing due, or configured to never send). We _could_ improve that, but doesn't seem performance-critical enough.
-    send_if_due.delay()  # _phone_home() wrapper serves as a place for the comment above
+def _exception_for_error_page(exception):
+    if get_bugsink_settings().MINIMIZE_INFORMATION_EXPOSURE:
+        return Exception("")
+    return exception
 
 
+@phone_home
+@durable_atomic()
 def home(request):
-    _phone_home()
-
     accepted_projects = request.user.project_set.filter(projectmembership__accepted=True).distinct()
     if accepted_projects.count() == 1:
         # if the user has exactly one project, we redirect them to that project
@@ -123,7 +112,7 @@ def trigger_error(request):
 @cache_control(max_age=60 * 60 * 24, immutable=True, public=True)
 @login_exempt
 def favicon(request: HttpRequest) -> HttpResponse:
-    file = (settings.BASE_DIR / "static" / "favicon.png").open("rb")
+    file = (settings.BASE_DIR / "static" / "favicon.ico").open("rb")
     return FileResponse(file)
 
 
@@ -220,7 +209,9 @@ def counts(request):
                     count_model.delay(app_label, model.__name__)
 
                     try:
-                        cached = CachedModelCount.objects.get(app_label=app_label, model_name=model.__name__)
+                        # This diagnostic falls back to one cached count per table when counting times out.
+                        with ignore_n_plus_one():
+                            cached = CachedModelCount.objects.get(app_label=app_label, model_name=model.__name__)
                         counts[app_label][model.__name__] = AnnotatedCount(cached.count, cached.last_updated)
                     except CachedModelCount.DoesNotExist:
                         counts[app_label][model.__name__] = AnnotatedCount("too many; count scheduled in snappea", None)
@@ -244,12 +235,23 @@ def silence_email_system_warning(request):
     return HttpResponseRedirect(next_url)
 
 
+@user_passes_test(lambda u: u.is_superuser)
+@require_POST
+@atomic_for_request_method
+def silence_remote_message(request, message_id):
+    RemoteMessage.objects.filter(key=message_id).update(silenced=True)
+
+    next_url = request.POST.get("next", "/")
+    if not is_safe_next_url(next_url, request):
+        next_url = "/"
+    return HttpResponseRedirect(next_url)
+
+
 @requires_csrf_token
 @cors_for_api_view
 def bad_request(request, exception, template_name=ERROR_400_TEMPLATE_NAME):
     # verbatim copy of Django's default bad_request view, but with "exception" in the context
-    # doing this for any-old-Django-site is probably a bad idea, but here the security/convenience tradeoff is fine,
-    # especially because we only show str(exception) in the template.
+    # (unless MINIMIZE_INFORMATION_EXPOSURE is enabled).
     if request.path.startswith("/api/"):
         template_name = "4xx_5xx_api.txt"
 
@@ -263,15 +265,14 @@ def bad_request(request, exception, template_name=ERROR_400_TEMPLATE_NAME):
             ERROR_PAGE_TEMPLATE % {"title": "Bad Request (400)", "details": ""},
         )
 
-    return HttpResponseBadRequest(template.render({"exception": exception}))
+    return HttpResponseBadRequest(template.render({"exception": _exception_for_error_page(exception)}))
 
 
 @requires_csrf_token
 @cors_for_api_view
 def server_error(request, template_name=ERROR_500_TEMPLATE_NAME):
     # verbatim copy of Django's default server_error view, but with "exception" in the context
-    # doing this for any-old-Django-site is probably a bad idea, but here the security/convenience tradeoff is fine,
-    # especially because we only show str(exception) in the template.
+    # (unless MINIMIZE_INFORMATION_EXPOSURE is enabled).
     _, exception, _ = sys.exc_info()
 
     if request.path.startswith("/api/"):
@@ -287,7 +288,7 @@ def server_error(request, template_name=ERROR_500_TEMPLATE_NAME):
             ERROR_PAGE_TEMPLATE % {"title": "Server Error (500)", "details": ""},
         )
 
-    return HttpResponseServerError(template.render({"exception": exception}))
+    return HttpResponseServerError(template.render({"exception": _exception_for_error_page(exception)}))
 
 
 @requires_csrf_token
@@ -300,7 +301,7 @@ def permission_denied(request, exception, template_name=ERROR_403_TEMPLATE_NAME)
     # * try to give a correct content-type on-response
     if request.path.startswith("/api/"):
         template_name = "4xx_5xx_api.txt"
-    return django_permission_denied(request, exception, template_name)
+    return django_permission_denied(request, _exception_for_error_page(exception), template_name)
 
 
 @requires_csrf_token
@@ -308,4 +309,4 @@ def permission_denied(request, exception, template_name=ERROR_403_TEMPLATE_NAME)
 def page_not_found(request, exception, template_name=ERROR_404_TEMPLATE_NAME):
     if request.path.startswith("/api/"):
         template_name = "4xx_5xx_api.txt"
-    return django_page_not_found(request, exception, template_name)
+    return django_page_not_found(request, _exception_for_error_page(exception), template_name)

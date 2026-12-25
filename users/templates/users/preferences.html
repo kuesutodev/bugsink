@@ -31,8 +31,12 @@
         {% tailwind_formfield form.theme_preference %}
         {% tailwind_formfield form.language %}
 
-        <button name="action" value="invite" class="font-bold text-slate-800 dark:text-slate-100 border-slate-500 dark:border-slate-400 pl-4 pr-4 pb-2 pt-2 border-2 bg-cyan-200 dark:bg-cyan-700 hover:bg-cyan-400 dark:hover:bg-cyan-600 active:ring-3 rounded-md">{% translate "Save" %}</button>
+        <button name="action" value="preferences" class="font-bold text-slate-800 dark:text-slate-100 border-slate-500 dark:border-slate-400 pl-4 pr-4 pb-2 pt-2 border-2 bg-cyan-200 dark:bg-cyan-700 hover:bg-cyan-400 dark:hover:bg-cyan-600 active:ring-3 rounded-md">{% translate "Save" %}</button>
         </form>
+
+        <div class="mt-8 text-sm">
+            <a href="{% url 'change_password' %}" class="text-cyan-500 dark:text-cyan-300 font-bold">{% translate "Change password" %}</a>
+        </div>
 
         <div class="mt-10 border-t border-slate-200 dark:border-slate-700 pt-6">
             <h2 class="text-2xl my-4 font-bold">{% translate "Web3 Login" %}</h2>
@@ -59,7 +63,10 @@
             <p class="mb-4">{% translate "No web3 addresses linked yet." %}</p>
             {% endif %}
 
-            <div class="space-y-3 md:space-y-0 md:space-x-3">
+            <div id="web3-link-controls"
+                 class="space-y-3 md:space-y-0 md:space-x-3"
+                 data-challenge-url="{% url 'web3_challenge' %}"
+                 data-verify-url="{% url 'web3_verify' %}">
                 <button type="button" data-web3-link="evm" class="font-bold text-slate-800 dark:text-slate-100 border-slate-500 dark:border-slate-400 pl-4 pr-4 pb-2 pt-2 border-2 bg-cyan-200 dark:bg-cyan-700 hover:bg-cyan-400 dark:hover:bg-cyan-600 active:ring-3 rounded-md">{% translate "Link EVM wallet" %}</button>
                 <button type="button" data-web3-link="sol" class="font-bold text-slate-800 dark:text-slate-100 border-slate-500 dark:border-slate-400 pl-4 pr-4 pb-2 pt-2 border-2 bg-cyan-200 dark:bg-cyan-700 hover:bg-cyan-400 dark:hover:bg-cyan-600 active:ring-3 rounded-md">{% translate "Link Solana wallet" %}</button>
             </div>
@@ -68,82 +75,8 @@
     </div>
 </div>
 
-<script>
-function getCookie(name) {
-    const value = `; ${document.cookie}`;
-    const parts = value.split(`; ${name}=`);
-    if (parts.length === 2) return parts.pop().split(';').shift();
-}
+{% endblock %}
 
-function bytesToBase64(bytes) {
-    let binary = "";
-    for (const byte of bytes) binary += String.fromCharCode(byte);
-    return btoa(binary);
-}
-
-function showWeb3LinkError(message) {
-    const error = document.getElementById("web3-link-error");
-    error.textContent = message;
-    error.classList.remove("hidden");
-}
-
-function showWeb3LinkSuccess(message) {
-    const success = document.getElementById("web3-link-success");
-    success.textContent = message;
-    success.classList.remove("hidden");
-}
-
-async function web3Request(url, body) {
-    const response = await fetch(url, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "X-CSRFToken": getCookie("csrftoken"),
-        },
-        body: JSON.stringify(body),
-    });
-    const data = await response.json();
-    if (!data.ok) throw new Error(data.error || "Web3 request failed");
-    return data;
-}
-
-async function linkEvm() {
-    if (!window.ethereum) throw new Error("No EVM wallet found");
-    const accounts = await window.ethereum.request({method: "eth_requestAccounts"});
-    const address = accounts[0];
-    const challenge = await web3Request("{% url 'web3_challenge' %}", {chain: "evm", address, purpose: "link"});
-    const signature = await window.ethereum.request({method: "personal_sign", params: [challenge.message, address]});
-    return web3Request("{% url 'web3_verify' %}", {challenge_id: challenge.challenge_id, signature});
-}
-
-async function linkSol() {
-    const provider = window.solana;
-    if (!provider) throw new Error("No Solana wallet found");
-    const connection = await provider.connect();
-    const address = connection.publicKey.toString();
-    const challenge = await web3Request("{% url 'web3_challenge' %}", {chain: "sol", address, purpose: "link"});
-    const encoded = new TextEncoder().encode(challenge.message);
-    const signed = await provider.signMessage(encoded, "utf8");
-    return web3Request("{% url 'web3_verify' %}", {
-        challenge_id: challenge.challenge_id,
-        signature: bytesToBase64(signed.signature),
-    });
-}
-
-document.querySelectorAll("[data-web3-link]").forEach((button) => {
-    button.addEventListener("click", async () => {
-        button.disabled = true;
-        try {
-            button.dataset.web3Link === "evm" ? await linkEvm() : await linkSol();
-            showWeb3LinkSuccess("Web3 address linked. Reloading...");
-            window.location.reload();
-        } catch (e) {
-            showWeb3LinkError(e.message);
-        } finally {
-            button.disabled = false;
-        }
-    });
-});
-</script>
-
+{% block extra_js %}
+<script src="{% static 'js/web3.js' %}"></script>
 {% endblock %}

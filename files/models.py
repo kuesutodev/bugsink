@@ -1,12 +1,15 @@
 import logging
 from contextlib import contextmanager
+from datetime import timedelta
 from io import BytesIO
 from django.db import models
 from django.db import transaction
+from django.db.models import Q
 
 from functools import partial
 
 from bugsink.streams import copy_stream_limited
+from sentry.assemble import ChunkFileState
 
 from .storage_registry import get_write_storage, get_storage
 from .object_kinds import (
@@ -14,6 +17,8 @@ from .object_kinds import (
 
 
 logger = logging.getLogger("bugsink.objectstorage")
+
+ASSEMBLY_ERROR_MAX_AGE = timedelta(minutes=1)
 
 
 def _binary_to_bytes(value):
@@ -23,14 +28,51 @@ def _binary_to_bytes(value):
     return value
 
 
-class Chunk(models.Model):
-    checksum = models.CharField(max_length=40, unique=True)  # unique implies index, which we also use for lookups
-    size = models.PositiveIntegerField()
-    data = models.BinaryField(null=False)  # as with Events, we can "eventually" move this out of the database
+class DifAssembly(models.Model):
+    # Upload status belongs here, not in Snappea: a task disappears from the queue before it starts running.
+    project = models.ForeignKey("projects.Project", on_delete=models.DO_NOTHING)
+    checksum = models.CharField(max_length=40)
+    debug_id = models.CharField(max_length=64, null=True, blank=True)
+    state = models.CharField(max_length=16, default=ChunkFileState.ASSEMBLING)
+    detail = models.CharField(max_length=255, blank=True, default="")
+    error_at = models.DateTimeField(null=True, blank=True, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True, editable=False, db_index=True)
+    # null=True because we set file only after successful assembly and registration.
+    # CASCADE: the simply correct solution, assumed to be performant enough
+    file = models.ForeignKey("File", null=True, blank=True, on_delete=models.CASCADE)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["project", "checksum", "debug_id"],
+                condition=Q(debug_id__isnull=False),
+                name="difassembly_project_checksum_debug",
+            ),
+            models.UniqueConstraint(
+                fields=["project", "checksum"],
+                condition=Q(debug_id__isnull=True),
+                name="difassembly_without_debug_id",
+            ),
+        ]
+
+
+class ArtifactBundleAssembly(models.Model):
+    # Artifact metadata is project-scoped, so the status must include the project too: the same bundle may still need
+    # to be registered for another project.
+    project = models.ForeignKey("projects.Project", on_delete=models.DO_NOTHING)
+    checksum = models.CharField(max_length=40)
+    state = models.CharField(max_length=16, default=ChunkFileState.CREATED)
+    detail = models.CharField(max_length=255, blank=True, default="")
+    error_at = models.DateTimeField(null=True, blank=True, editable=False)
     created_at = models.DateTimeField(auto_now_add=True, editable=False, db_index=True)
 
-    def __str__(self):
-        return self.checksum
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["project", "checksum"],
+                name="artifactbundleassembly_project_checksum",
+            ),
+        ]
 
 
 def get_storage_todo_for_instance(instance):
@@ -64,6 +106,41 @@ class StorageAwareQuerySet(models.QuerySet):
             cleanup_objects_on_storage((object_kind, key, storage_backend) for key, storage_backend in todos)
 
         return result
+
+
+class Chunk(models.Model):
+    checksum = models.CharField(max_length=40, unique=True)  # unique implies index, which we also use for lookups
+    size = models.PositiveIntegerField()
+    data = models.BinaryField(null=False)
+    storage_backend = models.CharField(max_length=255, blank=True, null=True, default=None, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True, editable=False, db_index=True)
+
+    objects = StorageAwareQuerySet.as_manager()
+
+    def __str__(self):
+        return self.checksum
+
+    @contextmanager
+    def open_for_read(self):
+        _, key, _, storage = resolve_storage_for_instance(self)
+
+        if storage is None:
+            yield BytesIO(_binary_to_bytes(self.data))
+            return
+
+        with storage.open(key, "rb") as f:
+            yield f
+
+    def get_raw_data(self):
+        with self.open_for_read() as f:
+            return f.read()
+
+    def delete(self, *args, **kwargs):
+        object_kind, key, storage_backend = get_storage_todo_for_instance(self)
+        if storage_backend is not None:
+            cleanup_objects_on_storage([(object_kind, key, storage_backend)])
+
+        return super().delete(*args, **kwargs)
 
 
 class File(models.Model):
@@ -129,17 +206,25 @@ def cleanup_objects_on_storage(todos):
 def _cleanup_objects_on_storage(todos):
     for object_kind, key, storage_backend in todos:
         try:
+            # Reuploading the same checksum after deletion commits but before this callback loses the new contents.
+            # We accept this narrow race, e.g. reuploading just as vacuum expires a file after 90 days without access.
             get_storage(object_kind, storage_backend).delete(key)
         except Exception as e:
             logger.error("Error during cleanup of %s on %s: %s", key, storage_backend, e)
 
 
 class FileMetadata(models.Model):
+    # CASCADE: the simply correct solution, assumed to be performant enough
     file = models.ForeignKey(File, null=False, on_delete=models.CASCADE, related_name="metadatas")
+
+    # FileMetadata as provided by the client (e.g. in a manifest); security-wise any facts noted here are not guaranteed
+    # to be correct / cannot be trusted. Our security boundary is: FileMetadata is bound to a Project, so you can only
+    # pollute your own Project's FileMetadata.
+    project = models.ForeignKey("projects.Project", on_delete=models.DO_NOTHING)
 
     # debug_id & file_type nullability: such data exists in manifest.json; we are future-proof for it although we
     # currently don't store it as such.
-    debug_id = models.UUIDField(max_length=40, null=True, blank=True)
+    debug_id = models.CharField(max_length=64, null=True, blank=True)
     file_type = models.CharField(max_length=255, null=True, blank=True)
     data = models.TextField()  # we just dump the rest in here; let's see how much we really need.
     created_at = models.DateTimeField(auto_now_add=True, editable=False, db_index=True)
@@ -149,7 +234,30 @@ class FileMetadata(models.Model):
         return f"debug_id: {self.debug_id} ({self.file_type})"
 
     class Meta:
-        # it's _imaginable_ that the below does not actually hold (we just trust the CLI, after all), but that wouldn't
-        # make any sense, so we just enforce a property that makes sense. Pro: lookups work. Con: if the client sends
-        # garbage, this is not exposed.
-        unique_together = (("debug_id", "file_type"),)
+        constraints = [
+            models.UniqueConstraint(
+                fields=["project", "debug_id", "file_type"],
+                name="filemeta_project_debug_type",
+            ),
+        ]
+
+
+def get_file_metadata_for_types(project, debug_ids, file_types, *, defer_file_data=False):
+    debug_ids = set(debug_ids)
+    if not debug_ids:
+        return []
+
+    queryset = FileMetadata.objects.select_related("file")
+    if defer_file_data:
+        queryset = queryset.defer("file__data")
+
+    return queryset.filter(project=project, debug_id__in=debug_ids, file_type__in=file_types)
+
+
+def get_file_metadata_for_debug_ids(project, debug_ids, file_type, *, defer_file_data=False):
+    """Return {debug_id: FileMetadata} for debug files visible to project."""
+    return {
+        metadata.debug_id: metadata
+        for metadata in get_file_metadata_for_types(
+            project, debug_ids, (file_type,), defer_file_data=defer_file_data)
+    }

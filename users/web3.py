@@ -12,8 +12,9 @@ from nacl.signing import VerifyKey
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import transaction
 from django.utils import timezone
+
+from bugsink.transaction import immediate_atomic
 
 from .models import Web3Address, Web3LoginChallenge
 
@@ -77,17 +78,32 @@ def sync_web3_allowlist(path=None):
             chain, normalized_address = parsed
             seen.add((chain, normalized_address))
 
-    with transaction.atomic():
+    with immediate_atomic():
         Web3Address.objects.update(is_allowed=False)
-        for chain, normalized_address in seen:
-            Web3Address.objects.update_or_create(
-                chain=chain,
-                normalized_address=normalized_address,
-                defaults={
-                    "address": normalized_address,
-                    "is_allowed": True,
-                },
-            )
+        if seen:
+            existing = {
+                (addr.chain, addr.normalized_address): addr
+                for addr in Web3Address.objects.filter(
+                    normalized_address__in=[normalized_address for _, normalized_address in seen]
+                )
+            }
+            to_update_pks = []
+            to_create = []
+            for chain, normalized_address in seen:
+                addr = existing.get((chain, normalized_address))
+                if addr is not None:
+                    to_update_pks.append(addr.pk)
+                else:
+                    to_create.append(Web3Address(
+                        chain=chain,
+                        address=normalized_address,
+                        normalized_address=normalized_address,
+                        is_allowed=True,
+                    ))
+            if to_update_pks:
+                Web3Address.objects.filter(pk__in=to_update_pks).update(is_allowed=True)
+            if to_create:
+                Web3Address.objects.bulk_create(to_create)
 
     return len(seen)
 
@@ -142,7 +158,7 @@ def verify_challenge_signature(challenge, signature):
 
 
 def password_login_allowed(user_model):
-    admins = user_model.objects.filter(is_active=True, is_superuser=True)
+    admins = user_model.objects.filter(is_active=True, is_deactivated=False, is_superuser=True)
     return not admins.exists() or admins.exclude(web3_addresses__isnull=False).exists()
 
 
@@ -150,9 +166,17 @@ def admin_uses_web3(user):
     return user.is_superuser and user.web3_addresses.exists()
 
 
+def removable_web3_address_ids(web3_addresses):
+    if len(web3_addresses) <= 1:
+        return []
+    allowed_count = sum(1 for addr in web3_addresses if addr.is_allowed)
+    return [
+        addr.id
+        for addr in web3_addresses
+        if not (addr.is_allowed and allowed_count <= 1)
+    ]
+
+
 def can_remove_web3_address(user, address):
-    if user.web3_addresses.count() <= 1:
-        return False
-    if address.is_allowed and user.web3_addresses.filter(is_allowed=True).count() <= 1:
-        return False
-    return True
+    web3_addresses = list(user.web3_addresses.all())
+    return address.id in removable_web3_address_ids(web3_addresses)

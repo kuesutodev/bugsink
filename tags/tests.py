@@ -1,8 +1,11 @@
 from unittest import TestCase as RegularTestCase
-from django.test import TestCase as DjangoTestCase
 from django.conf import settings
+from django.core.exceptions import BadRequest
 
+from bugsink.app_settings import override_settings as override_bugsink_settings
 from bugsink.test_utils import TransactionTestCase25251 as TransactionTestCase
+from bugsink.transaction import immediate_atomic
+from bugsink.query_checks import count_query_locations
 from projects.models import Project
 from issues.factories import get_or_create_issue, denormalized_issue_fields
 from events.factories import create_event, create_event_data
@@ -40,6 +43,9 @@ class DeduceTagsTestCase(RegularTestCase):
                 "ip_address": "123.123.123.123",
             },
             "transaction": "main",
+            "request": {
+                "url": "https://www.example.com/checkout/",
+            },
             "contexts": {
                 "trace": {
                     "trace_id": "1f2d3e4f5a6b5c8df9e0a1b2c3d4e5f",
@@ -61,6 +67,7 @@ class DeduceTagsTestCase(RegularTestCase):
             "environment": "prod",
             "handled": "false",
             "transaction": "main",
+            "url": "https://www.example.com/checkout/",
             "trace": "1f2d3e4f5a6b5c8df9e0a1b2c3d4e5f",
             "trace.span": "9a8b7c6d5e4f3a2c",
             "trace.ctx": "1f2d3e4f5a6b5c8df9e0a1b2c3d4e5f.9a8b7c6d5e4f3a2c",
@@ -77,8 +84,18 @@ class DeduceTagsTestCase(RegularTestCase):
             "user.ip_address": "123.123.123.123",
         })
 
+    def test_url_tag_excludes_query_and_fragment(self):
+        for url, expected in [
+            ("https://www.example.com/checkout/", "https://www.example.com/checkout/"),
+            ("https://www.example.com/checkout/?coupon=SAVE", "https://www.example.com/checkout/"),
+            ("https://www.example.com/checkout/#payment", "https://www.example.com/checkout/"),
+            ("https://www.example.com/checkout/?coupon=SAVE#payment", "https://www.example.com/checkout/"),
+        ]:
+            with self.subTest(url=url):
+                self.assertEqual(deduce_tags({"request": {"url": url}}), {"url": expected})
 
-class StoreTagsTestCase(DjangoTestCase):
+
+class StoreTagsTestCase(TransactionTestCase):
     # NOTE: I do quite a few assertNumQueries() in the below; super-brittle and opaque, of course. But at least the
     # brittle part is quick to fix (a single number) and provides a canary for performance regressions.
 
@@ -96,7 +113,8 @@ class StoreTagsTestCase(DjangoTestCase):
         self.assertEqual(self.event.tags.count(), 0)
 
     def test_store_1_tags(self):
-        with self.assertNumQueries(5 + self.correct_for_mysql):
+        # Ingestion supplies the write transaction; count only the queries made by store_tags.
+        with immediate_atomic(), self.assertNumQueries(5 + self.correct_for_mysql):
             store_tags(self.event, self.issue, {"foo": "bar"})
 
         self.assertEqual(self.event.tags.count(), 1)
@@ -109,7 +127,7 @@ class StoreTagsTestCase(DjangoTestCase):
         self.assertEqual(self.issue.tags.first().value.key.key, "foo")
 
     def test_store_5_tags(self):
-        with self.assertNumQueries(5 + self.correct_for_mysql):
+        with immediate_atomic(), self.assertNumQueries(5 + self.correct_for_mysql):
             store_tags(self.event, self.issue, {f"k-{i}": f"v-{i}" for i in range(5)})
 
         self.assertEqual(self.event.tags.count(), 5)
@@ -143,7 +161,22 @@ class StoreTagsTestCase(DjangoTestCase):
         self.assertEqual(IssueTag.objects.filter(issue=self.issue).count(), 512)
 
 
-class DigestTagsTestCase(DjangoTestCase):
+class IssueTagDisplayTestCase(TransactionTestCase):
+    def test_many_tag_keys_do_not_make_the_overview_query_every_key(self):
+        project = Project.objects.create(name="Test Project")
+        issue, _ = get_or_create_issue(project)
+        event = create_event(project, issue=issue)
+        store_tags(event, issue, {f"key-{i:03d}": "value" for i in range(101)})
+
+        for attribute in ("tags_summary", "tags_all"):
+            with self.subTest(attribute=attribute):
+                # One query lists the keys; each displayed key needs one more query for its values.
+                with self.assertNumQueries(101):
+                    groups = getattr(issue, attribute)
+                self.assertEqual([f"key-{i:03d}" for i in range(100)], [group[0].key.key for group in groups])
+
+
+class DigestTagsTestCase(TransactionTestCase):
     def test_auto_ip_address(self):
         project = Project.objects.create(name="Test Project")
         issue, _ = get_or_create_issue(project)
@@ -178,6 +211,30 @@ class DigestTagsTestCase(DjangoTestCase):
         digest_tags(event_data, event, issue)
 
         self.assertEqual([], [e.value.value for e in event.get_tags])
+
+    def test_max_event_tags_keeps_first_user_tags(self):
+        project = Project.objects.create(name="Test Project")
+        issue, _ = get_or_create_issue(project)
+        event = create_event(project, issue=issue)
+
+        event_data = {
+            "tags": {
+                "user_tag_1": "one",
+                "user_tag_2": "two",
+                "user_tag_3": "three",
+            },
+            "server_name": "synthetic",
+        }
+
+        with override_bugsink_settings(MAX_EVENT_TAGS=2):
+            with self.assertLogs("bugsink.ingest", level="WARNING"):
+                digest_tags(event_data, event, issue)
+
+        self.assertEqual(["user_tag_1", "user_tag_2"], [
+            tag.value.key.key for tag in event.tags.order_by("value__key__key")
+        ])
+        self.assertFalse(event.tags.filter(value__key__key="user_tag_3").exists())
+        self.assertFalse(event.tags.filter(value__key__key="server_name").exists())
 
 
 class SearchParserTestCase(RegularTestCase):
@@ -218,6 +275,48 @@ class SearchParserTestCase(RegularTestCase):
             ({"key": "quoted value"}, "and further text"),
             parse_query('key:"quoted value" and further text'))
 
+        self.assertEqual(({"key": ""}, ""), parse_query('key:""'))
+
+        self.assertEqual(({}, 'key:"unterminated value'), parse_query('key:"unterminated value'))
+
+    def test_parser_limits_distinct_tag_filters_to_100(self):
+        query = " ".join(f"key{i}:value" for i in range(100))
+        self.assertEqual(len(parse_query(query).tags), 100)
+
+        # Repeating a key replaces its value; it doesn't add a filter.
+        self.assertEqual(parse_query(query + " key0:replacement").tags["key0"], "replacement")
+        with self.assertRaisesRegex(BadRequest, "Search supports at most 100 tag filters\\."):
+            parse_query(query + " another:value")
+
+    def test_parser_supports_escaped_quotes(self):
+        self.assertEqual(({"key": 'a "quoted" value'}, ""), parse_query(r'key:"a \"quoted\" value"'))
+
+    def test_parser_supports_escaped_backslashes(self):
+        self.assertEqual(({"key": "a \\ value"}, ""), parse_query(r'key:"a \\ value"'))
+
+    def test_parser_supports_quoted_keys(self):
+        self.assertEqual(({"bugsink:release": "1.2"}, ""), parse_query('"bugsink:release":"1.2"'))
+
+    def test_parser_ignores_colons_inside_quotes(self):
+        self.assertEqual(({"key": "value"}, '"not:a tag"'), parse_query('"not:a tag" key:value'))
+
+        self.assertEqual(({"key": "value:with:colons"}, ""), parse_query('key:"value:with:colons"'))
+
+    def test_parser_splits_on_leftmost_unquoted_colon(self):
+        self.assertEqual(
+            ({"url": "https://www.example.com/checkout/"}, ""), parse_query("url:https://www.example.com/checkout/"))
+
+        self.assertEqual(
+            ({"url": "https://www.example.com/checkout/"}, ""), parse_query('url:"https://www.example.com/checkout/"'))
+
+        self.assertEqual(({"key": "value:with:colons"}, ""), parse_query("key:value:with:colons"))
+
+    def test_parser_uses_last_duplicate_tag(self):
+        self.assertEqual(({"key": "plain"}, ""), parse_query('key:"quoted value" key:plain'))
+
+        self.assertEqual(({"key": "quoted value"}, ""), parse_query('key:plain key:"quoted value"'))
+
+    def test_parser_preserves_spacing_around_removed_tags(self):
         # This is the kind of test that just documents "what is" rather than "what I believe is right". The weirdness
         # here is mostly the double space "on  both" which is the result of just cutting out the key:value bits. But...
         # I'm not invested in getting this more precise (yet), because this whole case is a bit weird. I'd much rather
@@ -228,7 +327,7 @@ class SearchParserTestCase(RegularTestCase):
             parse_query("text on key:value both sides"))
 
 
-class SearchTestCase(DjangoTestCase):
+class SearchTestCase(TransactionTestCase):
     """'Integration'-test; assuming Tags are stored correctly in the DB, can we search for them?"""
 
     def setUp(self):
@@ -270,7 +369,8 @@ class SearchTestCase(DjangoTestCase):
         self.assertEqual(search_x("k-0:v-0").count(), 2)
 
         # an "AND" query should yield the same 2
-        self.assertEqual(search_x("k-0:v-0 k-1:v-1").count(), 2)
+        with count_query_locations("tag search"):
+            self.assertEqual(search_x("k-0:v-0 k-1:v-1").count(), 2)
 
         # non-matching tag: no results
         self.assertEqual(search_x("k-0:nosuchthing").count(), 0)
@@ -307,6 +407,24 @@ class SearchTestCase(DjangoTestCase):
 
     def test_search_issues(self):
         self._test_search(lambda query: search_issues(self.project, Issue.objects.all(), query))
+
+    def test_search_issues_without_project(self):
+        self._test_search(lambda query: search_issues(None, Issue.objects.all(), query))
+
+    def test_search_issues_by_url(self):
+        issue, _ = get_or_create_issue(project=self.project, event_data=create_event_data("url"))
+        event = create_event(self.project, issue=issue)
+        digest_tags({
+            "request": {"url": "https://www.example.com/checkout/?coupon=SAVE#payment"},
+        }, event, issue)
+
+        result = search_issues(
+            self.project,
+            Issue.objects.all(),
+            'url:"https://www.example.com/checkout/"',
+        )
+
+        self.assertEqual([issue], list(result))
 
 
 class VacuumEventlessIssueTagsTestCase(TransactionTestCase):

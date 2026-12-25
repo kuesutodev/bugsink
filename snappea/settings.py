@@ -4,13 +4,15 @@ from django.conf import settings
 DEFAULTS = {
     "TASK_ALWAYS_EAGER": False,
 
-    # no_bandit_expl: monitored in #195
-    "PID_FILE": "/tmp/bugsink/snappea.pid",  # nosec
+    "PID_FILE": None,
 
     # no_bandit_expl: the usage of this path (in the foreman) is protected with `b108_makedirs`
     "WAKEUP_CALLS_DIR": "/tmp/snappea.wakeup",  # nosec
 
     "NUM_WORKERS": 4,
+
+    # Stop accepting events at this many queued tasks.
+    "QUEUE_SIZE": None,
 
     # Workaholic mode: I will not stop, even when I'm told to, until _all_ of my tasks are done. This was built for the
     # case of Docker but might just be useful outside it. Consider:

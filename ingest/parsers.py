@@ -141,9 +141,19 @@ class StreamingEnvelopeParser:
                 raise ParseError("EOF when reading headers; what is this a header for then?")
 
         try:
-            return json.loads(header_stream_value.decode("utf-8"))  # points 1, 2
+            header = header_stream_value.decode("utf-8")  # point 1
+        except UnicodeDecodeError as e:
+            raise ParseError("Header not UTF-8") from e
+
+        try:
+            headers = json.loads(header)  # point 2
         except json.JSONDecodeError as e:
             raise ParseError("Header not JSON") from e
+
+        if not isinstance(headers, dict):
+            raise ParseError("Headers must be a JSON object")
+
+        return headers
 
     def get_envelope_headers(self):
         if self.envelope_headers is None:

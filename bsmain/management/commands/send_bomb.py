@@ -1,8 +1,8 @@
 import io
-import zlib
+import zlib_rust as zlib
 import os
 import uuid
-import brotli
+import brotli_rs as brotli
 
 import requests
 

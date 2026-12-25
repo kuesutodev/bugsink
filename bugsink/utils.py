@@ -1,5 +1,6 @@
 import random
 import logging
+import time
 from collections import defaultdict
 
 from django.utils import timezone
@@ -12,6 +13,7 @@ from django.db.models import ForeignKey, F
 
 # imported here to avoid breakage on conf scripts which depend on these 3 utils to be part of .utils (backwards compat)
 from .conf_utils import deduce_allowed_hosts, deduce_script_name, eat_your_own_dogfood  # noqa: F401
+from .transaction import assert_outside_immediate_atomic
 
 # alias for the random module that is explicitly used in "non-cryptographic" contexts; this is a utility to avoid false
 # positives in (bandit) security scans that complain about the use of `random`; by flagging a use as "non-cryptographic"
@@ -19,6 +21,14 @@ from .conf_utils import deduce_allowed_hosts, deduce_script_name, eat_your_own_d
 nc_rnd = random
 
 logger = logging.getLogger("bugsink.email")
+
+
+def email_backend_delivers_mail():
+    return settings.EMAIL_BACKEND not in [
+        "bugsink.email_backends.QuietConsoleEmailBackend",
+        "django.core.mail.backends.console.EmailBackend",
+        "django.core.mail.backends.dummy.EmailBackend",
+    ]
 
 
 def is_safe_next_url(url, request):
@@ -34,21 +44,24 @@ def is_safe_next_url(url, request):
     )
 
 
-def sends_email_as_bugsink_but_is_not_hosted_on_bugsink(from_email, allowed_hosts):
-    if from_email is None:
+def email_uses_bugsink_domain(email):
+    if email is None:
         return False
 
-    normalized_from_email = str(from_email).strip().lower()
-    if not (
-        normalized_from_email.endswith("@bugsink.com") or
-        normalized_from_email.endswith("@bugsink.com>")
-    ):
+    normalized_email = str(email).strip().lower()
+    return normalized_email.endswith("@bugsink.com") or normalized_email.endswith("@bugsink.com>")
+
+
+def sends_email_as_bugsink_but_is_not_hosted_on_bugsink(from_email, allowed_hosts):
+    if not email_uses_bugsink_domain(from_email):
         return False
 
     return not any(str(host).strip().lower().lstrip(".").endswith("bugsink.com") for host in allowed_hosts)
 
 
-def send_rendered_email(subject, base_template_name, recipient_list, context=None):
+def send_rendered_email(subject, base_template_name, recipient_list, context=None, *, count_toward_quota=True):
+    assert_outside_immediate_atomic()
+
     from phonehome.models import Installation
 
     # Clean up; Django will do the same: https://github.com/django/django/blob/main/django/core/mail/message.py#L354
@@ -56,6 +69,18 @@ def send_rendered_email(subject, base_template_name, recipient_list, context=Non
     recipient_list = [r for r in recipient_list if r]
     if not recipient_list:
         return
+
+    refused_recipient_list = [r for r in recipient_list if email_uses_bugsink_domain(r)]
+    if refused_recipient_list:
+        logger.error(
+            "Refusing to send email with subject '%s' to %s. You are not Bugsink, so configure the user with their "
+            "own email address instead of an @bugsink.com address.",
+            subject,
+            refused_recipient_list,
+        )
+        recipient_list = [r for r in recipient_list if r not in refused_recipient_list]
+        if not recipient_list:
+            return
 
     if sends_email_as_bugsink_but_is_not_hosted_on_bugsink(settings.DEFAULT_FROM_EMAIL, settings.ALLOWED_HOSTS):
         logger.error(
@@ -68,7 +93,7 @@ def send_rendered_email(subject, base_template_name, recipient_list, context=Non
         )
         return
 
-    if not Installation.check_and_inc_email_quota(timezone.now()):
+    if count_toward_quota and not Installation.check_and_inc_email_quota(timezone.now()):
         logger.warning(
             "Email quota exceeded; not sending email with subject '%s' to %s",
             subject,
@@ -94,7 +119,14 @@ def send_rendered_email(subject, base_template_name, recipient_list, context=Non
 
     msg.attach_alternative(html_content, "text/html")
 
-    msg.send(fail_silently=False)  # (fail_silently=False is the default)
+    t0 = time.monotonic()
+    try:
+        msg.send(fail_silently=False)  # (fail_silently=False is the default)
+    except Exception as e:
+        Installation.record_email_attempt(False, time.monotonic() - t0, e.__class__.__name__)
+        raise
+    else:
+        Installation.record_email_attempt(True, time.monotonic() - t0)
 
 
 def get_model_topography():

@@ -73,7 +73,6 @@ class Migration(migrations.Migration):
     # strictly speaking, running this migration before the others is not necessary, but it seems like the right thing to
     # first choose the journaling mode and then create the tables.
     run_before = [
-        ('admin', '0001_initial'),
         ('auth', '0001_initial'),
         ('contenttypes', '0001_initial'),
         ('sessions', '0001_initial'),
@@ -82,7 +81,7 @@ class Migration(migrations.Migration):
         ('issues', '0001_initial'),
         ('projects', '0001_initial'),
         ('releases', '0001_initial'),
-        ('teams', '0001_initial'),
+        ('teams', '0001_b_squashed_initial'),
         ('users', '0001_initial'),
     ]
 

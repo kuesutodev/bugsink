@@ -3,6 +3,7 @@ from snappea.decorators import shared_task
 
 from bugsink.utils import get_model_topography, delete_deps_with_budget
 from bugsink.transaction import immediate_atomic, delay_on_commit
+from bugsink.query_checks import count_query_locations
 
 DELETE_OLD_EVENTS_BATCH_SIZE = 500
 
@@ -120,6 +121,7 @@ def delete_events_older_than_sync(cutoff, project_id=None, on_batch=None):
     return total_deleted, total_batches, project_summaries
 
 
+@count_query_locations("delete_events_older_than_batch")
 def delete_events_older_than_batch(project_id, cutoff):
     from .models import Event
     from projects.models import Project
@@ -143,8 +145,8 @@ def _delete_events(project, pks_to_delete):
     # section lifted from events/retention.py
     from events.retention import cleanup_events_on_storage, EvictionCounts
 
-    # based on ingest/views.py
-    from ingest.views import update_issue_counts
+    # based on ingest/digestion.py
+    from ingest.digestion import update_issue_counts
 
     # we assume "include_never_evict" here; we'll just take the blunt approach for this task/command
     TurningPoint.objects.filter(triggering_event_id__in=pks_to_delete).update(triggering_event=None)

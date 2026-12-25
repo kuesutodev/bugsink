@@ -26,6 +26,7 @@ if os.getenv("DB", "sqlite") == "mysql":
         'NAME': 'bugsink',
         'USER': os.environ["DB_USER"],
         'PASSWORD': os.environ["DB_PASSWORD"],
+        'HOST': os.getenv("DB_HOST", ""),
     }
 
 elif os.getenv("DB", "sqlite") == "postgres":
@@ -38,9 +39,6 @@ elif os.getenv("DB", "sqlite") == "postgres":
     }
 
 elif os.getenv("DB", "sqlite") == "sqlite":
-    # In development, we just keep the databases inside the root directory of the source-code. In production this is
-    # "not recommended" (very foolish): this path maps to the virualenv's root directory, which is not a good place to
-    # store databases.
     DATABASES["default"]["NAME"] = BASE_DIR / 'db.sqlite3'
     DATABASES["default"]["TEST"]["NAME"] = BASE_DIR / 'test.sqlite3'
     DATABASES["default"]["OPTIONS"]["query_timeout"] = 0.11  # canary config: fail-fast in development.
@@ -53,8 +51,13 @@ elif os.getenv("DB", "sqlite") == "sqlite":
 else:
     raise ValueError("Unknown DB", os.getenv("DB"))
 
-# {  postponed, for starters we'll do something like SNAPPEA_ALWAYS_EAGER
-# DATABASES["snappea"]["TEST"]["NAME"] = BASE_DIR / 'test.snappea.sqlite3'
+DATABASES["snappea"]["TEST"]["NAME"] = BASE_DIR / 'test.snappea.sqlite3'
+
+if I_AM_RUNNING == "TEST":
+    # in test runs, we don't want to accidentally use a real database (e.g. if the test suite is run with a different
+    # environment variable than expected). So we override the database name to a non-existent path. This will cause any
+    # accidental usage of the database to fail fast.
+    DATABASES["default"]["NAME"] = "/this/path/does/not/exist/and/should/not/be/used.db"
 
 
 # {PROTOCOL}://{PUBLIC_KEY}:{DEPRECATED_SECRET_KEY}@{HOST}{PATH}/{PROJECT_ID}
@@ -69,15 +72,17 @@ SNAPPEA = {
     "TASK_ALWAYS_EAGER": True,  # at least for (unit) tests, this is a requirement
     "NUM_WORKERS": 1,
 
-    # no_bandit_expl: development setting, we know that this is insecure "in theory" at least
+    # development.py is precisly the intended use for a non-None PID_FILE: no systemd/Docker, i.e. no process manager
+    # no_bandit_expl: usage locations use b108_makedirs;
     "PID_FILE": "/tmp/bugsink/snappea.pid",  # nosec B108
 }
 
-EMAIL_HOST = os.getenv("EMAIL_HOST")
-EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER")
-EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD")
-EMAIL_PORT = 587
-EMAIL_USE_TLS = True
+EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
+# EMAIL_HOST = os.getenv("EMAIL_HOST")
+# EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER")
+# EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD")
+# EMAIL_PORT = 587
+# EMAIL_USE_TLS = True
 
 SERVER_EMAIL = DEFAULT_FROM_EMAIL = 'Bugsink Development Server <bugsink@example.org>'
 
@@ -90,10 +95,6 @@ BUGSINK = {
 
     "BASE_URL": "http://bugsink:8000",  # no trailing slash
     "SITE_TITLE": "Bugsink",  # you can customize this as e.g. "My Bugsink" or "Bugsink for My Company"
-
-    # undocumented feature: this enables the admin interface. I'm not sure where the admin will fit in the final
-    # version, so that's why it's not documented.
-    "USE_ADMIN": True,
 
     # In development, I want to be able to upload broken events, so I can test their downstream rendering/processing.
     # Has the added benefit that the integration tests can run (event_samples repo contains broken events).
@@ -118,8 +119,6 @@ BUGSINK = {
 
     "KEEP_ARTIFACT_BUNDLES": True,  # in development: useful to preserve sourcemap uploads
 
-    # in development we want optional features enabled to [1] play with them and [2] have the tests work
-    "FEATURE_MINIDUMPS": True,
     # Avoid polluting phonehome from local development and test runs.
     "PHONEHOME": False,
 }
@@ -139,7 +138,6 @@ if not I_AM_RUNNING == "TEST":
                 "basepath": safe_join(BASE_DIR, "filestorage"),
                 "compression_algorithm": "br",
             },
-            "USE_FOR_WRITE": True,
         },
     }
 

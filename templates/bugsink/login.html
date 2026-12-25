@@ -10,7 +10,7 @@
 <div class="bg-cyan-100 dark:bg-cyan-900 h-screen overflow-y-scroll flex items-center justify-center"> {# the cyan background #}
     <div class="bg-white dark:bg-slate-900 lg:w-5/12 md:6/12 w-10/12">  {# the centered box #}
         <div class="bg-slate-200 dark:bg-slate-800 absolute left-1/2 transform -translate-x-1/2 -translate-y-1/2 rounded-full p-4 md:p-8">  {# the logo #}
-                <a href="{{ script_prefix }}/"><img src="{% static 'images/bugsink-logo.png' %}" class="h-8 w-8 md:h-16 md:w-16 dark:hidden block" alt="Bugsink logo"><img src="{% static 'images/bugsink-logo-dark.png' %}" class="h-8 w-8 md:h-16 md:w-16 hidden dark:block" alt="Bugsink logo"></a>
+                <a href="{{ script_prefix }}/"><img src="{% static 'images/bugsink-logo-32.png' %}" srcset="{% static 'images/bugsink-logo-32.png' %} 32w, {% static 'images/bugsink-logo-64.png' %} 64w" sizes="(min-width: 768px) 64px, 32px" class="h-8 w-8 md:h-16 md:w-16 block" alt="Bugsink logo"></a>
         </div>
 
         <div class="p-12 md:pt-24 md:pl-24 md:pr-24 md:pb-16">
@@ -31,7 +31,12 @@
             <div id="web3-login-error" class="hidden mb-4 text-red-500 dark:text-red-400"></div>
             {% csrf_token %}
 
-            <div class="space-y-3">
+            <div id="web3-login-controls"
+                 class="space-y-3"
+                 data-challenge-url="{% url 'web3_challenge' %}"
+                 data-verify-url="{% url 'web3_verify' %}"
+                 data-home-url="{% url 'home' %}"
+                 data-next="{{ next }}">
                 <button type="button" data-web3-login="evm" class="bg-slate-800 font-medium mb-4 p-2 md:p-4 text-white uppercase w-full">{% translate "Login with EVM wallet" %}</button>
                 <button type="button" data-web3-login="sol" class="bg-slate-800 font-medium mb-4 p-2 md:p-4 text-white uppercase w-full">{% translate "Login with Solana wallet" %}</button>
             </div>
@@ -60,76 +65,8 @@
     </div>
 </div>
 
-<script>
-function getCookie(name) {
-    const value = `; ${document.cookie}`;
-    const parts = value.split(`; ${name}=`);
-    if (parts.length === 2) return parts.pop().split(';').shift();
-}
+{% endblock %}
 
-function bytesToBase64(bytes) {
-    let binary = "";
-    for (const byte of bytes) binary += String.fromCharCode(byte);
-    return btoa(binary);
-}
-
-function showWeb3Error(message) {
-    const error = document.getElementById("web3-login-error");
-    error.textContent = message;
-    error.classList.remove("hidden");
-}
-
-async function web3Request(url, body) {
-    const response = await fetch(url, {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "X-CSRFToken": getCookie("csrftoken"),
-        },
-        body: JSON.stringify(body),
-    });
-    const data = await response.json();
-    if (!data.ok) throw new Error(data.error || "Web3 login failed");
-    return data;
-}
-
-async function loginWithEvm() {
-    if (!window.ethereum) throw new Error("No EVM wallet found");
-    const accounts = await window.ethereum.request({method: "eth_requestAccounts"});
-    const address = accounts[0];
-    const challenge = await web3Request("{% url 'web3_challenge' %}", {chain: "evm", address, purpose: "login"});
-    const signature = await window.ethereum.request({method: "personal_sign", params: [challenge.message, address]});
-    return web3Request("{% url 'web3_verify' %}", {challenge_id: challenge.challenge_id, signature, next: "{{ next|escapejs }}"});
-}
-
-async function loginWithSol() {
-    const provider = window.solana;
-    if (!provider) throw new Error("No Solana wallet found");
-    const connection = await provider.connect();
-    const address = connection.publicKey.toString();
-    const challenge = await web3Request("{% url 'web3_challenge' %}", {chain: "sol", address, purpose: "login"});
-    const encoded = new TextEncoder().encode(challenge.message);
-    const signed = await provider.signMessage(encoded, "utf8");
-    return web3Request("{% url 'web3_verify' %}", {
-        challenge_id: challenge.challenge_id,
-        signature: bytesToBase64(signed.signature),
-        next: "{{ next|escapejs }}",
-    });
-}
-
-document.querySelectorAll("[data-web3-login]").forEach((button) => {
-    button.addEventListener("click", async () => {
-        button.disabled = true;
-        try {
-            const result = button.dataset.web3Login === "evm" ? await loginWithEvm() : await loginWithSol();
-            window.location = result.redirect_url || "{% url 'home' %}";
-        } catch (e) {
-            showWeb3Error(e.message);
-        } finally {
-            button.disabled = false;
-        }
-    });
-});
-</script>
-
+{% block extra_js %}
+<script src="{% static 'js/web3.js' %}"></script>
 {% endblock %}

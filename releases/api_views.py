@@ -1,8 +1,9 @@
-from rest_framework import viewsets
-from rest_framework.exceptions import ValidationError
-from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes
+from rest_framework import status, viewsets
+from rest_framework.response import Response
+from drf_spectacular.utils import extend_schema, OpenApiExample, OpenApiParameter, OpenApiTypes
 
 from bugsink.api_pagination import AscDescCursorPagination
+from bugsink.api_capabilities import lookup, token_guard
 from bugsink.api_mixins import AtomicRequestMixin
 
 from .models import Release
@@ -19,17 +20,18 @@ class ReleasePagination(AscDescCursorPagination):
 
 
 class ReleaseViewSet(AtomicRequestMixin, viewsets.ModelViewSet):
-    """
-    LIST requires: ?project=<id>
-    Ordered by sort_epoch.
-    CREATE allowed. DELETE potential TODO.
-    """
     queryset = Release.objects.all()
     serializer_class = ReleaseListSerializer
     http_method_names = ["get", "post", "head", "options"]
     pagination_class = ReleasePagination
 
+    @token_guard("releases:read", guarding_project=lookup(query="project"))
     @extend_schema(
+        summary="List releases",
+        description=(
+            "List releases for a project. "
+            "Pass the integer project ID in the required `project` query parameter."
+        ),
         parameters=[
             OpenApiParameter(
                 name="project",
@@ -40,20 +42,47 @@ class ReleaseViewSet(AtomicRequestMixin, viewsets.ModelViewSet):
             ),
         ]
     )
-    def list(self, request, *args, **kwargs):
+    def list(self, request, project, *args, **kwargs):
+        self.project = project
         return super().list(request, *args, **kwargs)
+
+    @token_guard("releases:create", guarding_project=lookup(serializer="project"))
+    @extend_schema(
+        summary="Create a release",
+        description=(
+            "Create a release for a project. "
+            "`project` is the integer project ID. `version` is the release version string."
+        ),
+        request=ReleaseCreateSerializer,
+        responses=ReleaseDetailSerializer,
+        examples=[
+            OpenApiExample(
+                "Create release",
+                value={"project": 1, "version": "my-package@1.2.3"},
+                request_only=True,
+            ),
+        ],
+    )
+    def create(self, request, serializer, project, *args, **kwargs):
+        self.perform_create(serializer)
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
+    @token_guard("releases:read", guarding_release=lookup(url="pk"))
+    @extend_schema(
+        summary="Retrieve a release",
+        description="Retrieve a release by release UUID.",
+        responses=ReleaseDetailSerializer,
+    )
+    def retrieve(self, request, release, *args, **kwargs):
+        return Response(self.get_serializer(release).data)
 
     def filter_queryset(self, queryset):
         queryset = super().filter_queryset(queryset)
         if self.action != "list":
             return queryset
 
-        query_params = self.request.query_params
-        project_id = query_params.get("project")
-        if not project_id:
-            raise ValidationError({"project": ["This field is required."]})
-
-        return queryset.filter(project=project_id)
+        return queryset.filter(project=self.project)
 
     def get_serializer_class(self):
         if self.action == "create":

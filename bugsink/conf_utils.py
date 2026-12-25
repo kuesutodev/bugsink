@@ -1,4 +1,5 @@
-from urllib.parse import urlparse
+import logging
+from urllib.parse import urlparse, unquote
 
 
 from .version import version
@@ -53,6 +54,37 @@ def deduce_script_name(base_url):
     return path if path not in (None, "", "/") else None
 
 
+def parse_database_url(url):
+    """Parse DATABASE_URL into a Django DATABASES entry dict."""
+    parsed = urlparse(url)
+
+    # urlparse returns percent-encoded username/password/path; decode each component individually
+    # so that reserved characters (e.g. @ or : in a password) are passed to the driver correctly.
+    def _unquote(value):
+        return unquote(value) if value is not None else None
+
+    if parsed.scheme == "mysql":
+        return {
+            "ENGINE": "django.db.backends.mysql",
+            "NAME": unquote(parsed.path.lstrip("/")),
+            "USER": _unquote(parsed.username),
+            "PASSWORD": _unquote(parsed.password),
+            "HOST": parsed.hostname,
+            "PORT": parsed.port or "3306",
+        }
+    elif parsed.scheme in ["postgres", "postgresql"]:
+        return {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": unquote(parsed.path.lstrip("/")),
+            "USER": _unquote(parsed.username),
+            "PASSWORD": _unquote(parsed.password),
+            "HOST": parsed.hostname,
+            "PORT": parsed.port or "5432",
+        }
+    else:
+        raise ValueError("For DATABASE_URL, only mysql and postgres are supported, not '%s'" % parsed.scheme)
+
+
 def int_or_none(value):
     if value is None:
         return None
@@ -68,6 +100,7 @@ def eat_your_own_dogfood(sentry_dsn, **kwargs):
     See https://www.bugsink.com/docs/dogfooding/
     """
     import sentry_sdk.serializer
+    from sentry_sdk.integrations.logging import LoggingIntegration
     sentry_sdk.serializer.MAX_DATABAG_DEPTH = float("inf")
     sentry_sdk.serializer.MAX_DATABAG_BREADTH = float("inf")
 
@@ -76,13 +109,12 @@ def eat_your_own_dogfood(sentry_dsn, **kwargs):
 
     default_kwargs = {
         "dsn": sentry_dsn,
+        "integrations": [LoggingIntegration(level=None, event_level=logging.ERROR)],
 
         # Don't event types which are not supported by Bugsink:
         "traces_sample_rate": 0,
         "send_client_reports": False,
         "auto_session_tracking": False,
-
-        "send_default_pii": True,
 
         # see (e.g.) https://github.com/getsentry/sentry-python/issues/377 for why this is necessary; I really really
         # dislike Sentry's silent dropping of local variables; let's see whether "just send everything" makes for

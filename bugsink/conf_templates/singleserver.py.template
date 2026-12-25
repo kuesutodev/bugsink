@@ -48,6 +48,7 @@ TIME_ZONE = 'UTC'  # alternatively, e.g. 'Europe/Amsterdam'
 SNAPPEA = {
     "TASK_ALWAYS_EAGER": False,
     "NUM_WORKERS": 4,
+    # "QUEUE_SIZE": 1000,  # Stop accepting events at this many queued tasks.
 
     "PID_FILE": None,
     # alternatively (if you don't trust systemd to get at most one snappea foreman running; or if you don't use systemd
@@ -90,8 +91,11 @@ BUGSINK = {
     # The URL where the Bugsink instance is hosted. This is used in the email notifications and to construct DSNs.
     "BASE_URL": "https://{{ host }}",  # no trailing slash
 
+    # Optional base URL advertised for file uploads when clients cannot reach BASE_URL. Defaults to BASE_URL.
+    # "UPLOAD_BASE_URL": "https://uploads.example.com",
+
     # you can customize this as e.g. "My Bugsink" or "Bugsink for My Company"
-    "SITE_TITLE": "Bugsink",  
+    "SITE_TITLE": "Bugsink",
 
     # Settings for Users, Teams and Projects
     "SINGLE_USER": False,
@@ -112,8 +116,17 @@ BUGSINK = {
     # "MAX_EVENT_COMPRESSED_SIZE": 200 * _KIBIBYTE,
     # "MAX_ENVELOPE_SIZE": 100 * _MEBIBYTE,
     # "MAX_ENVELOPE_COMPRESSED_SIZE": 20 * _MEBIBYTE,
+    # "MAX_CSP_REPORT_SIZE": 64 * _KIBIBYTE,
+    # "MAX_EVENT_TAGS": 100,
     # For large MAX_FILE_SIZE values, you may want OBJECT_STORAGES["file"] configured too.
     # "MAX_FILE_SIZE": 2 * _GIBIBYTE,
+    # "MAX_SOURCE_CONTEXT_FILE_SIZE": 10 * _MEBIBYTE,
+
+    # "MAX_EMAILS_PER_HOUR": 60,
+    # "MAX_EMAILS_PER_MONTH": None,
+
+    # Feature flags:
+    # "FEATURE_BROTLI": True,
 
     "INGEST_STORE_BASE_DIR": "{{ base_dir }}/ingestion",
 
@@ -123,6 +136,7 @@ BUGSINK = {
 
     # Webhook outbound security:
     # "ALERTS_WEBHOOK_OUTBOUND_MODE": "open",  # or "allowlist_only"
+    # For Telegram alerts in allowlist_only mode, allow api.telegram.org.
     # "ALERTS_WEBHOOK_ALLOW_LIST": ["hooks.example.com", "203.0.113.0/24"],
     # "ALERTS_WEBHOOK_DENY_LIST": ["bad.example.com", "198.51.100.0/24"],
     # "ALERTS_WEBHOOK_DENY_NON_GLOBAL": True,
@@ -137,6 +151,7 @@ BUGSINK = {
     #     },
     # },
     #
+    # NOTE: basepath and get_basepath must provide separate directories for different object kinds.
     # "OBJECT_STORAGES": {
     #     "file": {
     #         "local_files": {

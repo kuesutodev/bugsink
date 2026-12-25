@@ -1,9 +1,10 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 from django.db.models import Sum, Max
 
+from bugsink.query_checks import ignore_n_plus_one
 from bugsink.transaction import durable_atomic
 from snappea.models import Task, Stat
 from events.models import Event
@@ -53,7 +54,8 @@ class Command(BaseCommand):
             print("WARNING: when eviction is enabled, the numbers will be wrong")
 
             now = timezone.now()
-            with durable_atomic():
+            # This diagnostic intentionally queries seven fixed time windows.
+            with durable_atomic(), ignore_n_plus_one():
                 for window in [1, 10, 30, 60, 5 * 60, 60 * 60, 24 * 60 * 60]:
                     qs = Event.objects.filter(digested_at__gte=now - timedelta(seconds=window))
                     digested_in_window = qs.count()
@@ -88,7 +90,7 @@ class Command(BaseCommand):
                     print(f"  ingestion window: {ingestion_window:.1f}s, factor: {factor:.1f}")
 
     def snappea_stats(self, filter_task_name, window=None):
-        now_floor = datetime(*(datetime.now(timezone.utc).timetuple()[:5]), tzinfo=timezone.utc)
+        now_floor = datetime(*(datetime.now(dt_timezone.utc).timetuple()[:5]), tzinfo=dt_timezone.utc)
 
         print("""past n minutes  task                                              AVG                 SAT    MAX
                                                   done/s err/s   wall   wait  write   sat   wall   wait  write backlog""")  # noqa

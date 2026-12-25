@@ -1,29 +1,47 @@
 import io
 import pprint
 import re
-import brotli
+import zlib  # intentionally uses C-zlib to test compatibility with the Rust codec
+import zlib_rust
+import brotli_rs as brotli
 
 from unittest import TestCase as RegularTestCase
 from unittest.mock import patch
-from django.test import TestCase as DjangoTestCase
 from django.test import SimpleTestCase
 from django.test import override_settings
 from django.core.exceptions import SuspiciousOperation
 from django.core import mail
 from django.contrib.auth import get_user_model
 from django.test.utils import CaptureQueriesContext
-from django.db import connection
+from django.db import connection, transaction, IntegrityError
+from snappea.settings import get_settings as get_snappea_settings
 from .wsgi import allowed_hosts_error_message
 
 from .test_utils import TransactionTestCase25251 as TransactionTestCase
-from .transaction import immediate_atomic
+from .transaction import durable_atomic, immediate_atomic, immediate_semaphores, get_stat
 from .volume_based_condition import VolumeBasedCondition
-from .utils import send_rendered_email
+from .utils import email_backend_delivers_mail, send_rendered_email
 from .streams import (
-    compress_with_zlib, GeneratorReader, WBITS_PARAM_FOR_GZIP, WBITS_PARAM_FOR_DEFLATE, MaxDataReader,
-    MaxDataWriter, zlib_generator, brotli_generator, BrotliError)
+    compress_with_zlib, GeneratorReader, DEFAULT_CHUNK_SIZE, WBITS_PARAM_FOR_GZIP, WBITS_PARAM_FOR_DEFLATE,
+    MaxDataReader, MaxLengthExceeded,
+    MaxDataWriter, zlib_generator, brotli_generator, BrotliError, ZlibStreamWriter)
 
 User = get_user_model()
+
+
+class CompressionDependencyTestCase(RegularTestCase):
+    def test_brotli_bindings_are_not_installed(self):
+        """Keep automatic Brotli support out of dependencies that discover it.
+
+        This test prevents accidental inclusion of Brotli bindings in the dependency tree.
+        See https://www.bugsink.com/blog/bye-bye-brotli/. requests, urllib3, sentry-sdk (and possibly future deps) would
+        pick up Brotli support automatically if it were installed, which we don't want.
+        """
+        with self.assertRaises(ImportError):
+            import brotli  # noqa: F401
+
+        with self.assertRaises(ImportError):
+            import brotlicffi  # noqa: F401
 
 
 def apply_n(f, n, v):
@@ -40,6 +58,16 @@ class VolumeBasedConditionTestCase(RegularTestCase):
 
         vbc2 = VolumeBasedCondition.from_dict(vbc.to_dict())
         self.assertEqual(vbc, vbc2)
+
+
+class EmailBackendDeliversMailTestCase(SimpleTestCase):
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+    def test_importable_delivering_backend_delivers_mail(self):
+        self.assertTrue(email_backend_delivers_mail())
+
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.dummy.EmailBackend")
+    def test_known_non_delivering_backend_does_not_deliver_mail(self):
+        self.assertFalse(email_backend_delivers_mail())
 
 
 @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
@@ -62,7 +90,9 @@ class SendRenderedEmailTestCase(SimpleTestCase):
 
     @override_settings(DEFAULT_FROM_EMAIL="Bugsink <alerts@bugsink.com>", ALLOWED_HOSTS=["tenant.bugsink.com"])
     @patch("phonehome.models.Installation.check_and_inc_email_quota", return_value=True)
-    def test_send_rendered_email_allows_bugsink_sender_domain_when_hosted_on_bugsink_domain(self, _quota_ok):
+    @patch("phonehome.models.Installation.record_email_attempt")
+    def test_send_rendered_email_allows_bugsink_sender_domain_when_hosted_on_bugsink_domain(
+            self, record_attempt, _quota_ok):
         send_rendered_email(
             "Subject",
             "mails/welcome_email",
@@ -71,6 +101,7 @@ class SendRenderedEmailTestCase(SimpleTestCase):
         )
 
         self.assertEqual(1, len(mail.outbox))
+        record_attempt.assert_called_once()
 
 
 class StreamsTestCase(RegularTestCase):
@@ -94,6 +125,65 @@ class StreamsTestCase(RegularTestCase):
         reader = GeneratorReader(zlib_generator(compressed_stream, WBITS_PARAM_FOR_DEFLATE))
 
         self.assertEqual(myself_times_ten, reader.read())
+
+    def test_decompress_deflate_with_one_byte_chunks(self):
+        # An empty zlib result is not EOF, and output buffered until later must still be returned.
+        data = b"\x00" * 31
+        compressed = compress_with_zlib(io.BytesIO(data), WBITS_PARAM_FOR_DEFLATE)
+        reader = GeneratorReader(zlib_generator(io.BytesIO(compressed), WBITS_PARAM_FOR_DEFLATE, chunk_size=1))
+
+        self.assertEqual(data[:1], reader.read(1))
+        self.assertEqual(data[1:], reader.read())
+
+    def test_decompress_zlib_limits_output_allocation(self):
+        # Implementation-level comparison of zlib_generator before and after it started passing max_length.
+        plain_size = 10_000_000
+        chunk_size = 1_000
+
+        for wbits in [WBITS_PARAM_FOR_GZIP, WBITS_PARAM_FOR_DEFLATE]:
+            compressed = compress_with_zlib(io.BytesIO(b"\x00" * plain_size), wbits)
+
+            # Before: zlib_generator called decompress() without max_length. We do not do this anymore.
+            output_without_max_length = zlib.decompressobj(wbits=wbits).decompress(compressed[:chunk_size])
+            # Failure: a 1 kB compressed chunk allocates >1 MB before MaxDataReader can enforce its limit.
+            self.assertGreater(len(output_without_max_length), 1_000_000)
+
+            # After: zlib_generator passes max_length and bounds the returned bytes object.
+            output_with_max_length = next(zlib_generator(io.BytesIO(compressed), wbits, chunk_size=chunk_size))
+            self.assertLessEqual(len(output_with_max_length), chunk_size)
+
+    def test_decompress_zlib_requires_complete_stream(self):
+        # Proves truncated compressed bodies are not accepted as complete decoded bodies.
+        for wbits in [WBITS_PARAM_FOR_GZIP, WBITS_PARAM_FOR_DEFLATE]:
+            compressed = compress_with_zlib(io.BytesIO(b"hello" * 100), wbits)
+
+            with self.assertRaises(zlib_rust.error):
+                list(zlib_generator(io.BytesIO(compressed[:-1]), wbits))
+
+    def test_decompress_stdlib_compressed_stream(self):
+        data = b"hello" * 1000
+        for wbits in [WBITS_PARAM_FOR_GZIP, WBITS_PARAM_FOR_DEFLATE]:
+            compressed = zlib.compress(data, wbits=wbits)
+            reader = GeneratorReader(zlib_generator(io.BytesIO(compressed), wbits, chunk_size=7))
+
+            self.assertEqual(data, reader.read())
+
+    def test_compress_for_stdlib_decompression(self):
+        data = b"hello" * 1000
+        for wbits in [WBITS_PARAM_FOR_GZIP, WBITS_PARAM_FOR_DEFLATE]:
+            compressed = compress_with_zlib(io.BytesIO(data), wbits, chunk_size=7)
+
+            self.assertEqual(data, zlib.decompress(compressed, wbits=wbits))
+
+    def test_zlib_stream_writer_for_stdlib_decompression(self):
+        data = b"hello" * 1000
+        output = io.BytesIO()
+        writer = ZlibStreamWriter(output, level=6, wbits=WBITS_PARAM_FOR_GZIP)
+        writer.write(data[:17])
+        writer.write(data[17:])
+        writer.close()
+
+        self.assertEqual(data, zlib.decompress(output.getvalue(), wbits=WBITS_PARAM_FOR_GZIP))
 
     def test_compress_decompress_brotli(self):
         with open(__file__, 'rb') as f:
@@ -152,6 +242,18 @@ class StreamsTestCase(RegularTestCase):
 
         self.assertEqual("Max length (250) exceeded", str(e.exception))
 
+    def test_max_data_reader_readline_is_limited(self):
+        reader = MaxDataReader(5, io.BytesIO(b"hello\n"))
+
+        with self.assertRaises(MaxLengthExceeded):
+            reader.readline()
+
+    def test_max_data_reader_rejects_unaccounted_methods(self):
+        reader = MaxDataReader(250, io.BytesIO(b"hello"))
+
+        with self.assertRaises(AttributeError):
+            reader.readinto(bytearray(5))
+
     def test_max_data_writer(self):
         stream = io.BytesIO()
         writer = MaxDataWriter(250, stream)
@@ -177,6 +279,12 @@ class StreamsTestCase(RegularTestCase):
         self.assertEqual(b"m a", reader.read(3))
         self.assertEqual(b" generator", reader.read(None))
 
+    def test_generator_reader_readline_preserves_large_chunks(self):
+        line = b"P" * DEFAULT_CHUNK_SIZE + b"S" * 1808 + b"\n"
+        reader = GeneratorReader(iter([line]))
+
+        self.assertEqual(line, reader.readline())
+
     def test_generator_reader_performance(self):
         # at least one test directly for GeneratorReader; doubles as a regression test for performance issue that showed
         # up when the underlying generator yielded relatively big chunks and the read() size was small. should run
@@ -195,7 +303,7 @@ class StreamsTestCase(RegularTestCase):
 
 
 @override_settings(DEBUG_CSRF=True)
-class CSRFViewsTestCase(DjangoTestCase):
+class CSRFViewsTestCase(TransactionTestCase):
 
     """
     Notes on (in)completeness of tests:
@@ -436,14 +544,14 @@ class SetRemoteAddrMiddlewareTestCase(RegularTestCase):
             SetRemoteAddrMiddleware.parse_x_forwarded_for("123.123.123.123,1.2.3.4")
 
 
-class ContentEncodingCheckMiddlewareTestCase(DjangoTestCase):
+class ContentEncodingCheckMiddlewareTestCase(TransactionTestCase):
 
     def test_speak_brotli_with_arbitrary_view_fails(self):
         response = self.client.post("/", headers={"Content-Encoding": "br"})
         self.assertTrue(b"Content-Encoding handling is not supported for endpoint `home`" in response.content)
 
 
-class AllowedHostsMsgTestCase(DjangoTestCase):
+class AllowedHostsMsgTestCase(TransactionTestCase):
 
     def test_allowed_hosts_error_message(self):
         self.maxDiff = None
@@ -488,6 +596,131 @@ class AllowedHostsMsgTestCase(DjangoTestCase):
 
 
 class TestAtomicTransactions(TransactionTestCase):
+
+    def test_commit_callback_can_start_another_write_transaction(self):
+        if connection.vendor != "sqlite":
+            self.skipTest("Checks the SQLite write semaphore")
+
+        def create_from_callback():
+            acquired = immediate_semaphores["default"].acquire(blocking=False)
+            if acquired:
+                immediate_semaphores["default"].release()
+            self.assertTrue(acquired, "Commit callback still holds the write semaphore")
+            self.assertTrue(User.objects.filter(username="outer").exists())
+            with immediate_atomic():
+                User.objects.create(username="callback")
+
+        with patch.dict(get_snappea_settings(), TASK_ALWAYS_EAGER=False):
+            with immediate_atomic():
+                User.objects.create(username="outer")
+                transaction.on_commit(create_from_callback)
+
+        self.assertTrue(User.objects.filter(username="callback").exists())
+
+    def test_eager_mode_holds_write_semaphore_during_transaction(self):
+        if connection.vendor != "sqlite":
+            self.skipTest("Checks the SQLite write semaphore")
+
+        with patch.dict(get_snappea_settings(), TASK_ALWAYS_EAGER=True):
+            with immediate_atomic():
+                acquired = immediate_semaphores["default"].acquire(blocking=False)
+                if acquired:
+                    immediate_semaphores["default"].release()
+                self.assertFalse(acquired)
+
+    def test_transaction_time_excludes_commit_callback(self):
+        before = get_stat("immediate_transaction")
+        with patch("bugsink.transaction.time.time", return_value=100) as clock:
+            with immediate_atomic():
+                transaction.on_commit(lambda: setattr(clock, "return_value", 110))
+
+        self.assertEqual(0, get_stat("immediate_transaction") - before)
+
+    def test_rolled_back_transaction_does_not_run_callbacks(self):
+        callbacks = []
+        with self.assertRaisesMessage(ValueError, "Abort transaction"):
+            with immediate_atomic():
+                User.objects.create(username="rolled_back")
+                transaction.on_commit(lambda: callbacks.append("rolled_back"))
+                raise ValueError("Abort transaction")
+
+        with immediate_atomic():
+            User.objects.create(username="committed")
+            transaction.on_commit(lambda: callbacks.append("committed"))
+
+        self.assertEqual(["committed"], callbacks)
+        self.assertFalse(User.objects.filter(username="rolled_back").exists())
+
+    def test_failed_commit_discards_callbacks_and_releases_semaphore(self):
+        # This tests failure during commit, rather than an exception in the transaction body:
+        # SQLite defers the foreign-key check until commit.
+        callbacks = []
+        with self.assertRaises(IntegrityError):
+            with immediate_atomic():
+                User.groups.through.objects.create(user_id=-1, group_id=-1)
+                transaction.on_commit(lambda: callbacks.append("failed"))
+
+        with immediate_atomic():
+            User.objects.create(username="committed")
+            transaction.on_commit(lambda: callbacks.append("committed"))
+
+        self.assertEqual(["committed"], callbacks)
+
+    def test_commit_callback_runs_when_transaction_exit_fails_after_commit(self):
+        seen = []
+
+        def fail_recording_transaction_time(using, stat, took):
+            # ImmediateAtomic records its timing after Django has committed.
+            if stat == "immediate_transaction":
+                raise ValueError("Exit failed after commit")
+
+        with patch("bugsink.transaction.inc_stat", side_effect=fail_recording_transaction_time):
+            with self.assertRaisesMessage(ValueError, "Exit failed after commit"):
+                with immediate_atomic():
+                    user_id = User.objects.create(username="committed").pk
+                    transaction.on_commit(lambda: seen.append(User.objects.filter(pk=user_id).exists()))
+
+        with immediate_atomic():
+            deleted, _ = User.objects.filter(pk=user_id).delete()
+
+        self.assertEqual(1, deleted)
+        self.assertEqual([True], seen)
+
+    def test_failing_commit_callback_preserves_read_transaction_mode(self):
+        if connection.vendor != "sqlite":
+            self.skipTest("Checks SQLite transaction modes")
+
+        def fail_on_commit():
+            raise ValueError("Commit callback failed")
+
+        with self.assertRaisesMessage(ValueError, "Commit callback failed"):
+            with immediate_atomic():
+                User.objects.create(username="committed")
+                transaction.on_commit(fail_on_commit)
+
+        with CaptureQueriesContext(connection) as queries_context:
+            with durable_atomic():
+                self.assertTrue(User.objects.filter(username="committed").exists())
+
+        self.assertEqual(["BEGIN"], [q["sql"] for q in queries_context if q["sql"].startswith("BEGIN")])
+
+    def test_failed_write_entry_does_not_make_later_reads_take_the_write_lock(self):
+        # Regression test: ImmediateAtomic left SQLite's BEGIN method patched when entering the transaction failed.
+        if connection.vendor != "sqlite":
+            self.skipTest("Checks SQLite transaction modes")
+
+        with durable_atomic():
+            with self.assertRaisesMessage(RuntimeError, "cannot be nested"):
+                with immediate_atomic():  # this will raise an exception because it is nested
+                    pass
+
+        # Start a separate read transaction on the same connection after handling the exception.
+        with CaptureQueriesContext(connection) as queries:
+            with durable_atomic():
+                User.objects.count()
+
+        # Before the fix, the failed entry left BEGIN patched to BEGIN IMMEDIATE, taking the write lock here.
+        self.assertEqual("BEGIN", queries[0]["sql"])
 
     def test_only_if_needed(self):
         with CaptureQueriesContext(connection) as queries_context:

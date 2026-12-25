@@ -1,9 +1,10 @@
 from functools import wraps
+import signal
 
 from django.shortcuts import get_object_or_404
 from django.core.exceptions import PermissionDenied
 
-from projects.models import Project
+from projects.models import Project, user_has_project_membership_access
 from issues.models import Issue
 from events.models import Event
 
@@ -13,6 +14,19 @@ from .transaction import durable_atomic, immediate_atomic
 def login_exempt(view):
     view.login_exempt = True
     return view
+
+
+def restore_sigint_handler(function):
+    """Restore the caller's SIGINT handler when a command returns or raises."""
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        original_handler = signal.getsignal(signal.SIGINT)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            signal.signal(signal.SIGINT, original_handler)
+
+    return wrapper
 
 
 def project_membership_required(function):
@@ -25,7 +39,7 @@ def project_membership_required(function):
         kwargs["project"] = project
         if request.user.is_superuser:
             return function(request, *args, **kwargs)
-        if project.users.filter(pk=request.user.pk).exists():
+        if user_has_project_membership_access(request.user, project):
             return function(request, *args, **kwargs)
 
         raise PermissionDenied("You don't have permission to access this project")
@@ -43,7 +57,7 @@ def issue_membership_required(function):
         kwargs["issue"] = issue
         if request.user.is_superuser:
             return function(request, *args, **kwargs)
-        if issue.project.users.filter(pk=request.user.pk).exists():
+        if user_has_project_membership_access(request.user, issue.project):
             return function(request, *args, **kwargs)
 
         raise PermissionDenied("You don't have permission to access this project")
@@ -61,7 +75,7 @@ def event_membership_required(function):
         kwargs["event"] = event
         if request.user.is_superuser:
             return function(request, *args, **kwargs)
-        if event.project.users.filter(pk=request.user.pk).exists():
+        if user_has_project_membership_access(request.user, event.project):
             return function(request, *args, **kwargs)
 
         raise PermissionDenied("You don't have permission to access this project")

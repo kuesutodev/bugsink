@@ -1,12 +1,13 @@
 from collections import namedtuple
-import json
 import sentry_sdk
 import logging
 
-from django.db.models import Q
+from ferrigments import RegexBudget
+
 from django.utils import timezone
 from django.shortcuts import render, get_object_or_404, redirect
-from django.http import HttpResponseRedirect, HttpResponseNotAllowed
+from django.http import HttpResponseRedirect, HttpResponseNotAllowed, HttpResponse
+from django.utils.http import content_disposition_header
 from django.urls import reverse
 from django.core.exceptions import PermissionDenied
 from django.http import Http404
@@ -15,27 +16,38 @@ from django.db.utils import OperationalError
 from django.conf import settings
 from django.utils.functional import cached_property
 
-from sentry.utils.safe import get_path
+from sentry.at_glitchtip_af9a700a8706.utils.safe import get_path
+from sentry.minidump import MINIDUMP_PROCESSING_ERROR
 from sentry_sdk_extensions import capture_or_log_exception
 
 from bugsink.decorators import project_membership_required, issue_membership_required, atomic_for_request_method
 from bugsink.transaction import durable_atomic
-from bugsink.period_utils import add_periods_to_datetime
 from bugsink.timed_sqlite_backend.base import different_runtime_limit
 from bugsink.utils import assert_
+from phonehome.utils import phone_home
 
 from events.models import Event
+from events.sparklines import get_issue_event_sparkline, get_issue_list_event_sparklines
 from events.ua_stuff import get_contexts_enriched_with_ua
 
-from compat.timestamp import format_timestamp
-from projects.models import ProjectMembership
+from projects.models import Project, ProjectMembership, get_issue_accessible_project_ids
 from tags.search import search_issues, search_events, search_events_optimized
-from theme.templatetags.issues import timestamp_with_millis
+from theme.templatetags.issues import HIGHLIGHT_REGEX_STEPS, timestamp_with_millis
 
-from .models import Issue, IssueQuerysetStateManager, IssueStateManager, TurningPoint, TurningPointKind
+from .models import (
+    Issue, IssueQuerysetStateManager, IssueStateManager, TurningPoint, TurningPointKind,
+    apply_issue_action, is_valid_issue_action, q_for_invalid_issue_action)
 from .forms import CommentForm
 from .utils import get_values, get_main_exception
-from events.utils import annotate_with_meta, apply_sourcemaps, get_sourcemap_images
+from events.utils import (
+    annotate_with_meta,
+    apply_sourcemaps,
+    get_sourcemap_images,
+    get_stacktrace_entries,
+    get_thread_stacktrace_entries,
+)
+from .markdown_issue import render_issue_md
+from .grouping_mechanisms import GROUPING_MECHANISMS, MECHANISM_INDEPENDENT_GROUPING
 
 logger = logging.getLogger("bugsink.issues")
 
@@ -55,28 +67,13 @@ GLOBAL_MUTE_OPTIONS = [
     MuteOption("until", "hour", 24, 100),
 ]
 
-
-class EagerPaginator(Paginator):
-    # Eager meaning non-lazy; this is a paginator that doesn't postpone the query (implicit in object_list) until the
-    # last moment (i.e. when the page is actually rendered). Prompted by the following unhappy combination of facts:
-    # * failure in evaluation in the object_list (in my case interrupt, but since this is DB-related: could be anything)
-    # * usage of sentry_sdk (when dogfooding)
-    # * sentry_sdk's serializer sees a Sequence (Page is a subclass of that) and proceeds accordingly ("fancily")
-    # * evaluating the qs and putting it in a list (caching) is in Page.__getitem__ only
-    # together, this means that sentry_sdk's serializer will again try to evaulate the QS, right after (and because),
-    # this failed, in an attempt to serialize local vars. When that happens: again. Etc.
-    #
-    # I'm blaming Django, btw: if you implement Sequence, don't do database stuff to get elements.
-    #
-    # On the now-removed lazyness: when you generate a page, you're going to display it, so just do that right away.
-
-    def _get_page(self, *args, **kwargs):
-        object_list = args[0]
-        object_list = list(object_list)
-        return Page(object_list, *(args[1:]), **kwargs)
+ISSUE_LIST_SORTS = {
+    "last_seen": ("-last_seen",),
+    "events": ("-digested_event_count", "-last_seen"),
+}
 
 
-class KnownCountPaginator(EagerPaginator):
+class KnownCountPaginator(Paginator):
     """optimization: we know the total count of the queryset, so we can avoid a count() query"""
     # see also: bugsink/api_pagination.py for an alternative approach
 
@@ -102,7 +99,7 @@ class UncountablePage(Page):
         return (self.paginator.per_page * (self.number - 1)) + len(self.object_list)
 
 
-class UncountablePaginator(EagerPaginator):
+class UncountablePaginator(Paginator):
     """optimization: counting is too expensive; to be used in a template w/o .count and .last"""
     # see also: bugsink/api_pagination.py for an alternative approach
 
@@ -128,149 +125,7 @@ def _request_repr(parsed_data):
     return method + " " + url
 
 
-def _is_valid_action(action, issue):
-    """We take the 'strict' approach of complaining even when the action is simply a no-op, because you're already in
-    the desired state."""
-
-    if action == "delete":
-        # any type of issue can be deleted
-        return True
-
-    if issue.is_resolved:
-        # any action is illegal on resolved issues (as per our current UI)
-        return False
-
-    if action.startswith("resolved_release:"):
-        release_version = action.split(":", 1)[1]
-        if release_version + "\n" in issue.events_at:
-            return False
-
-    elif action.startswith("mute"):
-        if issue.is_muted:
-            return False
-
-        # TODO muting with a VBC that is already met should be invalid. See 'Exception("The unmute condition is already'
-
-    elif action == "unmute":
-        if not issue.is_muted:
-            return False
-
-    return True
-
-
-def _q_for_invalid_for_action(action):
-    """returns a Q obj of issues for which the action is not valid."""
-
-    if action == "delete":
-        # delete is always valid, so we don't want any issues to be returned, https://stackoverflow.com/a/39001190
-        return Q(pk__in=[])
-
-    illegal_conditions = Q(is_resolved=True)  # any action is illegal on resolved issues (as per our current UI)
-
-    if action.startswith("resolved_release:"):
-        release_version = action.split(":", 1)[1]
-        illegal_conditions = illegal_conditions | Q(events_at__contains=release_version + "\n")
-
-    elif action.startswith("mute"):
-        illegal_conditions = illegal_conditions | Q(is_muted=True)
-
-    elif action == "unmute":
-        illegal_conditions = illegal_conditions | Q(is_muted=False)
-
-    return illegal_conditions
-
-
-def _make_history(issue_or_qs, action, user):
-    if action == "delete":
-        return  # we're about to delete the issue, so no history is needed (nor possible)
-
-    elif action == "resolve":
-        kind = TurningPointKind.RESOLVED
-    elif action.startswith("resolved"):
-        kind = TurningPointKind.RESOLVED
-    elif action.startswith("mute"):
-        kind = TurningPointKind.MUTED
-    elif action == "unmute":
-        kind = TurningPointKind.UNMUTED
-    else:
-        raise ValueError(f"unknown action: {action}")
-
-    if action.startswith("mute_for:"):
-        mute_for_params = action.split(":", 1)[1]
-        period_name, nr_of_periods, _ = mute_for_params.split(",")
-        unmute_after = add_periods_to_datetime(timezone.now(), int(nr_of_periods), period_name)
-        metadata = {"mute_for": {
-            "period_name": period_name, "nr_of_periods": int(nr_of_periods),
-            "unmute_after": format_timestamp(unmute_after)}}
-
-    elif action.startswith("mute_until:"):
-        mute_for_params = action.split(":", 1)[1]
-        period_name, nr_of_periods, gte_threshold = mute_for_params.split(",")
-        metadata = {"mute_until": {
-            "period_name": period_name, "nr_of_periods": int(nr_of_periods), "gte_threshold": gte_threshold}}
-
-    elif action == "mute":
-        metadata = {"mute_unconditionally": True}
-
-    elif action.startswith("resolved_release:"):
-        release_version = action.split(":", 1)[1]
-        metadata = {"resolved_release": release_version}
-    elif action == "resolved_next":
-        metadata = {"resolve_by_next": True}
-    elif action == "resolve":
-        metadata = {"resolved_unconditionally": True}
-    else:
-        metadata = {}
-
-    now = timezone.now()
-    if isinstance(issue_or_qs, Issue):
-        TurningPoint.objects.create(
-            project=issue_or_qs.project,
-            issue=issue_or_qs, kind=kind, user=user, metadata=json.dumps(metadata), timestamp=now)
-    else:
-        TurningPoint.objects.bulk_create([
-            TurningPoint(
-                project_id=issue.project_id, issue=issue, kind=kind, user=user, metadata=json.dumps(metadata),
-                timestamp=now)
-            for issue in issue_or_qs
-        ])
-
-
-def _apply_action(manager, issue_or_qs, action, user):
-    _make_history(issue_or_qs, action, user)
-
-    if action == "resolve":
-        manager.resolve(issue_or_qs)
-    elif action.startswith("resolved_release:"):
-        release_version = action.split(":", 1)[1]
-        manager.resolve_by_release(issue_or_qs, release_version)
-    elif action == "resolved_next":
-        manager.resolve_by_next(issue_or_qs)
-    # elif action == "reopen":  # not allowed from the UI
-    #     manager.reopen(issue_or_qs)
-    elif action == "mute":
-        manager.mute(issue_or_qs)
-    elif action.startswith("mute_for:"):
-        mute_for_params = action.split(":", 1)[1]
-        period_name, nr_of_periods, _ = mute_for_params.split(",")
-        unmute_after = add_periods_to_datetime(timezone.now(), int(nr_of_periods), period_name)
-        manager.mute(issue_or_qs, unmute_after=unmute_after)
-
-    elif action.startswith("mute_until:"):
-        mute_for_params = action.split(":", 1)[1]
-        period_name, nr_of_periods, gte_threshold = mute_for_params.split(",")
-
-        manager.mute(issue_or_qs, unmute_on_volume_based_conditions=json.dumps([{
-            "period": period_name,
-            "nr_of_periods": int(nr_of_periods),
-            "volume": int(gte_threshold),
-        }]))
-    elif action == "unmute":
-        manager.unmute(issue_or_qs)
-    elif action == "delete":
-        manager.delete(issue_or_qs)
-
-
+@phone_home
 def issue_list(request, project_pk, state_filter="open"):
     # to keep the write lock as short as possible, issue_list is split up into 2 parts (read/write vs pure reading),
     # which take in the order of 5ms / 120ms respectively. Some info is passed between transactions (project and
@@ -282,18 +137,26 @@ def issue_list(request, project_pk, state_filter="open"):
         return _issue_list_pt_2(request, project, state_filter, unapplied_issue_ids)
 
 
+@phone_home
+def global_issue_list(request, state_filter="open"):
+    # The global list mirrors issue_list's split between the write part and pure display reads.
+    accessible_project_ids, unapplied_issue_ids = _global_issue_list_pt_1(request, state_filter=state_filter)
+    with durable_atomic():
+        return _global_issue_list_pt_2(request, accessible_project_ids, state_filter, unapplied_issue_ids)
+
+
 @atomic_for_request_method
 @project_membership_required
 def _issue_list_pt_1(request, project, state_filter="open"):
     if request.method == "POST":
         issue_ids = request.POST.getlist('issue_ids[]')
-        issue_qs = Issue.objects.filter(pk__in=issue_ids)
-        illegal_conditions = _q_for_invalid_for_action(request.POST["action"])
+        issue_qs = Issue.objects.filter(project=project, is_deleted=False, pk__in=issue_ids)
+        illegal_conditions = q_for_invalid_issue_action(request.POST["action"])
         # list() is necessary because we need to evaluate the qs before any actions are actually applied (if we don't,
         # actions are always marked as illegal, because they are applied first, then checked (and applying twice is
         # illegal)
         unapplied_issue_ids = list(issue_qs.filter(illegal_conditions).values_list("id", flat=True))
-        _apply_action(
+        apply_issue_action(
             IssueQuerysetStateManager, issue_qs.exclude(illegal_conditions), request.POST["action"], request.user)
 
     else:
@@ -302,18 +165,54 @@ def _issue_list_pt_1(request, project, state_filter="open"):
     return project, unapplied_issue_ids
 
 
-def _issue_list_pt_2(request, project, state_filter, unapplied_issue_ids):
+@atomic_for_request_method
+def _global_issue_list_pt_1(request, state_filter="open"):
+    accessible_project_ids = get_issue_accessible_project_ids(request.user)
+
+    if request.method == "POST":
+        action = request.POST["action"]
+        if action.startswith("resolved_"):
+            raise PermissionDenied("Release-specific issue actions are project-scoped")
+
+        issue_ids = request.POST.getlist('issue_ids[]')
+        issue_qs = Issue.objects.filter(
+            project_id__in=accessible_project_ids, is_deleted=False, pk__in=issue_ids)
+        illegal_conditions = q_for_invalid_issue_action(action)
+        # list() is necessary because we need to evaluate the qs before any actions are actually applied (if we don't,
+        # actions are always marked as illegal, because they are applied first, then checked (and applying twice is
+        # illegal)
+        unapplied_issue_ids = list(issue_qs.filter(illegal_conditions).values_list("id", flat=True))
+        apply_issue_action(IssueQuerysetStateManager, issue_qs.exclude(illegal_conditions), action, request.user)
+
+    else:
+        unapplied_issue_ids = None
+
+    return accessible_project_ids, unapplied_issue_ids
+
+
+def _filter_issue_list_by_state(issue_list, state_filter):
     d_state_filter = {
         "open": lambda qs: qs.filter(is_resolved=False, is_muted=False),
         "unresolved": lambda qs: qs.filter(is_resolved=False),
-        "resolved": lambda qs: qs.filter(is_resolved=True),
-        "muted": lambda qs: qs.filter(is_muted=True),
+        "resolved": lambda qs: qs.filter(is_resolved=True, is_muted=False),
+        "muted": lambda qs: qs.filter(is_resolved=False, is_muted=True),
         "all": lambda qs: qs,
     }
 
-    issue_list = d_state_filter[state_filter](
-        Issue.objects.filter(project=project, is_deleted=False)
-    ).order_by("-last_seen")
+    return d_state_filter[state_filter](issue_list)
+
+
+def _get_issue_list_sort(request):
+    sort = request.GET.get("sort", "last_seen")
+    return sort if sort in ISSUE_LIST_SORTS else "last_seen"
+
+
+def _issue_list_pt_2(request, project, state_filter, unapplied_issue_ids):
+    sort = _get_issue_list_sort(request)
+    issue_list = _filter_issue_list_by_state(
+        project.issue_set.filter(is_deleted=False),
+        state_filter,
+    ).order_by(*ISSUE_LIST_SORTS[sort])
 
     if request.GET.get("q"):
         issue_list = search_issues(project, issue_list, request.GET["q"])
@@ -321,6 +220,10 @@ def _issue_list_pt_2(request, project, state_filter, unapplied_issue_ids):
     paginator = UncountablePaginator(issue_list, 250)
     page_number = request.GET.get("page")
     page_obj = paginator.get_page(page_number)
+    issue_sparklines = get_issue_list_event_sparklines(
+        [issue.id for issue in page_obj.object_list], timezone.now(), project.id)
+    for issue in page_obj.object_list:
+        issue.list_sparkline = issue_sparklines[issue.id]
 
     try:
         member = ProjectMembership.objects.get(project=project, user=request.user)
@@ -341,16 +244,61 @@ def _issue_list_pt_2(request, project, state_filter, unapplied_issue_ids):
         "disable_mute_buttons": state_filter in ("resolved", "muted"),
         "disable_unmute_buttons": state_filter in ("resolved", "open"),
         "q": request.GET.get("q", ""),
+        "sort": sort,
         "page_obj": page_obj,
     })
 
 
+def _global_issue_list_pt_2(request, accessible_project_ids, state_filter, unapplied_issue_ids):
+    sort = _get_issue_list_sort(request)
+    requested_project_ids = request.GET.getlist("project")
+    selected_project_ids = [pid for pid in accessible_project_ids if str(pid) in requested_project_ids]
+    issue_list = _filter_issue_list_by_state(
+        Issue.objects.filter(
+            project_id__in=selected_project_ids if requested_project_ids else accessible_project_ids, is_deleted=False),
+        state_filter,
+    ).select_related("project").order_by(*ISSUE_LIST_SORTS[sort])
+
+    paginator = UncountablePaginator(issue_list, 250)
+    page_number = request.GET.get("page")
+    page_obj = paginator.get_page(page_number)
+    issue_sparklines = get_issue_list_event_sparklines(
+        [issue.id for issue in page_obj.object_list], timezone.now())
+    for issue in page_obj.object_list:
+        issue.list_sparkline = issue_sparklines[issue.id]
+
+    return render(request, "issues/issue_list.html", {
+        "project": None,
+        "member": None,
+        "is_global_issue_list": True,
+        "state_filter": state_filter,
+        "mute_options": GLOBAL_MUTE_OPTIONS,
+
+        "unapplied_issue_ids": unapplied_issue_ids,
+
+        # design decision: we statically determine some disabledness (i.e. choices that will never make sense are
+        # disallowed), but we don't have any dynamic disabling based on the selected issues.
+        "disable_resolve_buttons": state_filter in ("resolved"),
+        "disable_mute_buttons": state_filter in ("resolved", "muted"),
+        "disable_unmute_buttons": state_filter in ("resolved", "open"),
+        "q": "",
+        "sort": sort,
+        "page_obj": page_obj,
+        "projects": Project.objects.filter(id__in=accessible_project_ids).order_by("name"),
+        "selected_project_ids": selected_project_ids,
+        "requested_project_ids": requested_project_ids,
+        "project_filter_unavailable": bool(requested_project_ids) and not selected_project_ids,
+    })
+
+
+@durable_atomic()
 def event_by_id(request, event_pk):
     # a view that allows to link straight to an event by (internal or external) id. This comes with the cost of a bunch
     # more queries and a Http redirect when actually visited, but [a] for internal id, it has the advantage of not
     # needing that event's issue id when rendering the link, and [b] For external id, it's a useful way to construct
     # links: the external id is all that's known SDK-side and may show up in a log or be stored in a DB.
     # Note that no Auth is needed here because nothing is actually shown.
+    # The redirect may reveal an issue UUID, but does not render event data; issue UUIDs are not treated as secrets.
     try:
         event = Event.objects.get(pk=event_pk)
     except Event.DoesNotExist:
@@ -368,8 +316,8 @@ def event_by_id(request, event_pk):
 
 
 def _handle_post(request, issue):
-    if _is_valid_action(request.POST["action"], issue):
-        _apply_action(IssueStateManager, issue, request.POST["action"], request.user)
+    if is_valid_issue_action(request.POST["action"], issue):
+        apply_issue_action(IssueStateManager, issue, request.POST["action"], request.user)
         issue.save()
 
     # note that if the action is not valid, we just ignore it (i.e. we don't show any error message or anything)
@@ -378,7 +326,7 @@ def _handle_post(request, issue):
     # resolve an issue for a specific release, and while you where thinking about that, it occurred for that
     # release. In that case it will probably stand out that your buttons don't become greyed out, and that the
     # dropdown no longer functions. already-true-vbc-unmute may be another exception to this rule.
-    return HttpResponseRedirect(request.path)
+    return HttpResponseRedirect(request.get_full_path())
 
 
 def _get_event(qs, issue, event_pk, digest_order, nav, bounds):
@@ -418,15 +366,16 @@ def _get_event(qs, issue, event_pk, digest_order, nav, bounds):
     elif event_pk is not None:
         # we match on both internal and external id, trying internal first
         try:
-            return Event.objects.get(pk=event_pk)
+            return Event.objects.get(issue=issue, pk=event_pk)
         except Event.DoesNotExist:
             # we match on external id "for user ergonomics"; notes as in `event_by_id` apply, except for the fact that
-            # in this case we have project availab, guaranteeing uniqueness & fast lookup.
-            return Event.objects.get(project=issue.project, event_id=event_pk)
+            # in this case we have the project available, guaranteeing uniqueness & fast lookup.
+            # We also filter by issue to guarantee we do not escape the URL's issue scope.
+            return Event.objects.get(project=issue.project, issue=issue, event_id=event_pk)
 
     elif digest_order is not None:
-        # "ergonomics" when people type this in the URL bar
-        return qs.get(digest_order=digest_order)
+        # used in the clickable sparkline
+        return Event.objects.get(issue=issue, digest_order=digest_order)
     else:
         raise Http404("Either event_pk, nav, or digest_order must be provided")
 
@@ -447,6 +396,7 @@ def _event_count(request, issue, event_x_qs):
             return "many"
 
 
+@phone_home
 @atomic_for_request_method
 @issue_membership_required
 def issue_event_stacktrace(request, issue, event_pk=None, digest_order=None, nav=None):
@@ -463,7 +413,13 @@ def issue_event_stacktrace(request, issue, event_pk=None, digest_order=None, nav
 
     parsed_data = event.get_parsed_data()
 
-    exceptions = get_values(parsed_data["exception"]) if "exception" in parsed_data else None
+    exceptions = get_stacktrace_entries(parsed_data)
+    thread_stacktraces = (
+        get_thread_stacktrace_entries(parsed_data)
+        if exceptions and exceptions[0]["is_exception_stacktrace"] else []
+    )
+    if len(thread_stacktraces) < 2:
+        thread_stacktraces = []
 
     try:
         # get_values for consistency (whether it's needed: unclear, since _meta is not actually in the specs)
@@ -477,7 +433,7 @@ def issue_event_stacktrace(request, issue, event_pk=None, digest_order=None, nav
         sentry_sdk.capture_exception(e)
 
     try:
-        apply_sourcemaps(parsed_data)
+        apply_sourcemaps(parsed_data, issue.project)
     except Exception as e:
         if settings.DEBUG or settings.I_AM_RUNNING == "TEST":
             # when developing/testing, I _do_ want to get notified
@@ -492,14 +448,18 @@ def issue_event_stacktrace(request, issue, event_pk=None, digest_order=None, nav
     # (possibly later) have this as something that is configurable at the user level.
     stack_of_plates = event.platform != "python"  # Python is the only platform that has chronological stacktraces
 
-    if exceptions is not None and len(exceptions) > 0:
-        if exceptions[-1].get('stacktrace') and exceptions[-1]['stacktrace'].get('frames'):
-            exceptions[-1]['stacktrace']['frames'][-1]['raise_point'] = True
+    if exceptions:
+        is_exception_stacktrace = exceptions[0]["is_exception_stacktrace"]
+        entry_to_mark = exceptions[-1] if is_exception_stacktrace else exceptions[0]
+
+        if entry_to_mark.get('stacktrace') and entry_to_mark['stacktrace'].get('frames'):
+            entry_to_mark['stacktrace']['frames'][-1]['raise_point'] = True
 
         if stack_of_plates:
             # NOTE manipulation of parsed_data going on here, this could be a trap if other parts depend on it
             # (e.g. grouper)
-            exceptions = [e for e in reversed(exceptions)]
+            if is_exception_stacktrace:
+                exceptions = [e for e in reversed(exceptions)]
             for exception in exceptions:
                 if not exception.get('stacktrace'):
                     continue
@@ -507,7 +467,16 @@ def issue_event_stacktrace(request, issue, event_pk=None, digest_order=None, nav
                     continue
                 exception['stacktrace']['frames'] = [f for f in reversed(exception['stacktrace']['frames'])]
 
+    if stack_of_plates:
+        for thread in thread_stacktraces:
+            thread["stacktrace"]["frames"] = list(reversed(thread["stacktrace"].get("frames") or []))
+
+    multiple_thread_stacktraces = bool(
+        exceptions and len(exceptions) > 1 and not exceptions[0]["is_exception_stacktrace"]
+    )
+
     return render(request, "issues/stacktrace.html", {
+        "highlight_budget": RegexBudget(HIGHLIGHT_REGEX_STEPS),
         "tab": "stacktrace",
         "this_view": "event_stacktrace",
         "project": issue.project,
@@ -518,6 +487,8 @@ def issue_event_stacktrace(request, issue, event_pk=None, digest_order=None, nav
         "request_repr": _request_repr(parsed_data),
         "exceptions": exceptions,
         "stack_of_plates": stack_of_plates,
+        "thread_stacktraces": thread_stacktraces,
+        "multiple_thread_stacktraces": multiple_thread_stacktraces,
         "mute_options": GLOBAL_MUTE_OPTIONS,
         "q": request.GET.get("q", ""),
         # event_qs_count is not used when there is no q, so no need to calculate it in that case
@@ -543,6 +514,7 @@ def issue_event_404(request, issue, event_x_qs, tab, this_view):
     })
 
 
+@phone_home
 @atomic_for_request_method
 @issue_membership_required
 def issue_event_breadcrumbs(request, issue, event_pk=None, digest_order=None, nav=None):
@@ -584,6 +556,7 @@ def _first_last(qs_with_digest_order):
     return first, last
 
 
+@phone_home
 @atomic_for_request_method
 @issue_membership_required
 def issue_event_details(request, issue, event_pk=None, digest_order=None, nav=None):
@@ -598,6 +571,11 @@ def issue_event_details(request, issue, event_pk=None, digest_order=None, nav=No
     except Event.DoesNotExist:
         return issue_event_404(request, issue, event_x_qs, "event-details", "event_details")
     parsed_data = event.get_parsed_data()
+
+    errors = parsed_data.get("errors")
+    minidump_processing_failed = isinstance(errors, list) and any(
+        isinstance(error, dict) and error.get("type") == MINIDUMP_PROCESSING_ERROR for error in errors
+    )
 
     key_info = [
         ("title", event.title()),
@@ -676,7 +654,7 @@ def issue_event_details(request, issue, event_pk=None, digest_order=None, nav=No
     contexts = get_contexts_enriched_with_ua(parsed_data)
 
     try:
-        sourcemaps_images = get_sourcemap_images(parsed_data)
+        sourcemaps_images = get_sourcemap_images(parsed_data, issue.project)
     except Exception as e:
         if settings.DEBUG or settings.I_AM_RUNNING == "TEST":
             # when developing/testing, I _do_ want to get notified
@@ -694,6 +672,7 @@ def issue_event_details(request, issue, event_pk=None, digest_order=None, nav=No
         "parsed_data": parsed_data,
         "request_repr": _request_repr(parsed_data),
         "key_info": key_info,
+        "minidump_processing_failed": minidump_processing_failed,
         "logentry_info": logentry_info,
         "deployment_info": deployment_info,
         "contexts": contexts,
@@ -704,9 +683,16 @@ def issue_event_details(request, issue, event_pk=None, digest_order=None, nav=No
         "event_qs_count": _event_count(request, issue, event_x_qs) if request.GET.get("q") else None,
         "has_prev": event.digest_order > first_do,
         "has_next": event.digest_order < last_do,
+        "issue_sparkline": get_issue_event_sparkline(
+            issue.id,
+            timezone.now(),
+            event.digested_at,
+            search_events(issue.project, issue, request.GET["q"]) if request.GET.get("q") else None,
+        ),
     })
 
 
+@phone_home
 @atomic_for_request_method
 @issue_membership_required
 def issue_history(request, issue):
@@ -724,7 +710,19 @@ def issue_history(request, issue):
         "mute_options": GLOBAL_MUTE_OPTIONS,
     })
 
+@atomic_for_request_method
+@issue_membership_required
+def issue_markdown(request, issue):
+    text = render_issue_md(issue)
+    as_attachment = "download" in request.GET
+    result = HttpResponse(text, content_type="text/markdown; charset=utf-8")
+    if as_attachment:
+        result["Content-Disposition"] = content_disposition_header(
+            as_attachment=True, filename=f"issue-{issue.friendly_id()}.md"
+        )
+    return result
 
+@phone_home
 @atomic_for_request_method
 @issue_membership_required
 def issue_tags(request, issue):
@@ -743,6 +741,7 @@ def issue_tags(request, issue):
     })
 
 
+@phone_home
 @atomic_for_request_method
 @issue_membership_required
 def issue_grouping(request, issue):
@@ -751,16 +750,28 @@ def issue_grouping(request, issue):
 
     event_qs = search_events(issue.project, issue, request.GET.get("q", ""))
     last_event = event_qs.order_by("digest_order").last()
+
+    grouping_mechanisms_by_age = [MECHANISM_INDEPENDENT_GROUPING] + [
+        mechanism.identifier for mechanism in reversed(GROUPING_MECHANISMS)
+    ]
+    grouping_order = {mechanism: i for i, mechanism in enumerate(grouping_mechanisms_by_age)}
+    groupers = sorted(
+        issue.grouping_set.all(),
+        key=lambda grouper: (grouping_order.get(grouper.grouping_mechanism, 999), grouper.grouping_key),
+    )
+
     return render(request, "issues/grouping.html", {
         "tab": "grouping",
         "project": issue.project,
         "issue": issue,
+        "groupers": groupers,
         "is_event_page": False,
         "request_repr": _request_repr(last_event.get_parsed_data()) if last_event is not None else "",
         "mute_options": GLOBAL_MUTE_OPTIONS,
     })
 
 
+@phone_home
 @atomic_for_request_method
 @issue_membership_required
 def issue_event_list(request, issue):
@@ -770,19 +781,19 @@ def issue_event_list(request, issue):
     # because we we need _actual events_ for display, and we don't have the regular has_prev/has_next (paginator
     # instead), we don't try to optimize using search_events_optimized in this view (except for counting)
     if "q" in request.GET:
-        event_list = search_events(issue.project, issue, request.GET["q"]).order_by("digest_order")
+        event_list = search_events(issue.project, issue, request.GET["q"]).order_by("-digest_order")
         event_x_qs = search_events_optimized(issue.project, issue, request.GET.get("q", ""))
         # we don't do the `_event_count` optimization here, because we need the correct number for pagination
         paginator = KnownCountPaginator(event_list, 250, count=event_x_qs.count())
     else:
-        event_list = issue.event_set.order_by("digest_order")
+        event_list = issue.event_set.order_by("-digest_order")
         # re 250: in general "big is good" because it allows a lot "at a glance".
         paginator = KnownCountPaginator(event_list, 250, count=issue.stored_event_count)
 
     page_number = request.GET.get("page")
     page_obj = paginator.get_page(page_number)
 
-    last_event = event_list.last()
+    last_event = event_list.first()
 
     return render(request, "issues/event_list.html", {
         "tab": "event-list",

@@ -18,6 +18,8 @@ https://docs.sentry.io/platforms/python/enriching-events/tags/
 """
 
 
+import logging
+
 from django.db import models
 from django.db.models import F, Q
 from django.db import connection
@@ -25,6 +27,10 @@ from django.db import connection
 from projects.models import Project
 from tags.utils import deduce_tags, is_mostly_unique
 from bugsink.moreiterutils import batched
+from bugsink.query_checks import count_query_locations
+from bugsink.app_settings import get_settings
+
+logger = logging.getLogger("bugsink.ingest")
 
 # Notes on .project as it lives on TagValue, IssueTag and EventTag:
 # In all cases, project could be derived through other means: for TagValue it's implied by TagKey.project; for IssueTag
@@ -104,7 +110,7 @@ class EventTag(models.Model):
             # for search, which filters a list of EventTag down to those matching certain values and a given issue.
             # (both orderings of the (value, issue) would work for the current search query; if we ever introduce
             # "search across issues" the below would work for that too (but the reverse wouldn't))
-            # also used by vacuum_eventless_issuetags (ORed Q(issue_id, value_id))
+            # also used by vacuum_eventless_issuetags to look up (value_id, issue_id) pairs
             models.Index(fields=['value', 'issue', 'digest_order']),
         ]
 
@@ -175,6 +181,14 @@ def digest_tags(event_data, event, issue):
             else:
                 tags[key] = event.remote_addr
 
+    # An event may carry an unbounded number of tags; without a cap a single event becomes ~4x that many row
+    # writes inside the (single-writer) digest transaction. Keep the first tags from deduce_tags(), which means
+    # user-provided tags are kept before later synthetic tags.
+    max_tags = get_settings().MAX_EVENT_TAGS
+    if len(tags) > max_tags:
+        logger.warning("event has %d tags; storing %d and dropping the rest", len(tags), max_tags)
+        tags = dict(list(tags.items())[:max_tags])
+
     store_tags(event, issue, tags)
 
 
@@ -189,6 +203,8 @@ def store_tags(event, issue, tags):
         _store_tags(event, issue, {k: v for k, v in kv_batch})
 
 
+# Each batch of at most 64 tags is checked separately, including MySQL's bulk-insert readbacks.
+@count_query_locations("store_tags batch")
 def _store_tags(event, issue, tags):
     def _uf(fields):
         # mysql "does not support updating conflicts with specifying unique fields that can trigger the upsert.";

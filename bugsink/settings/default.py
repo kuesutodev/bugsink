@@ -6,6 +6,9 @@ from pathlib import Path
 
 from django.utils.log import DEFAULT_LOGGING
 
+from ..version import version as __version__
+
+
 # We have a single file for our default settings, and expect (if they use the singleserver setup) the end-users to
 # configure their setup using a single bugsink_conf.py also. To be able to have (slightly) different settings for e.g.
 # logging for various commands, we expose a variable I_AM_RUNNING that can be used to determine what command is being
@@ -25,6 +28,8 @@ else:
 
 # Used for reporting / debugging purposes. The default docker conf template overrides this accordingly.
 IS_DOCKER = False
+
+TEST_RUNNER = "bugsink.test_runner.TransactionTestRunner"
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -52,7 +57,6 @@ X_FORWARDED_FOR_PROXY_COUNT = 0
 ALLOWED_HOSTS = ["*"]
 
 INSTALLED_APPS = [
-    'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
     'django.contrib.sessions',
@@ -61,7 +65,6 @@ INSTALLED_APPS = [
     'django.contrib.humanize',
 
     'tailwind',  # As currently set up, this is also needed in production (templatetags)
-    'admin_auto_filters',
     'rest_framework',
     'drf_spectacular',
     'drf_spectacular_sidecar',  # this brings the swagger-ui
@@ -75,7 +78,8 @@ REST_FRAMEWORK = {
         "bugsink.authentication.BearerTokenAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": [
-        "bugsink.permissions.IsGlobalAuthenticated",
+        "bugsink.permissions.IsAuthTokenAuthenticated",
+        "bugsink.permissions.HasRequiredCapability",
     ],
 
     "DEFAULT_RENDERER_CLASSES": [
@@ -90,16 +94,27 @@ REST_FRAMEWORK = {
 SPECTACULAR_SETTINGS = {
     'TITLE': 'Bugsink',
     'DESCRIPTION': 'Bugsink API Documentation',
-    'VERSION': '1.0.0',
+    'VERSION': __version__,
     'SERVE_INCLUDE_SCHEMA': False,  # keep the docs clean and not document the docs endpoint itself.
+    'SWAGGER_UI_DIST': 'SIDECAR',
+    'SWAGGER_UI_FAVICON_HREF': 'SIDECAR',
+    'SWAGGER_UI_SETTINGS': {'deepLinking': True, 'validatorUrl': None},
 
     "SECURITY": [
         {"bearerAuth": []}
     ],
     "ENUM_NAME_OVERRIDES": {
+        "MessagingServiceKindEnum": "alerts.models.get_alert_service_kind_choices",
+        "GroupingKeyMechanismEnum": "issues.grouping_mechanisms.GROUPING_CHOICES",
+        "GroupingMechanismEnum": "issues.grouping_mechanisms.GROUPING_MECHANISM_CHOICES",
         "TeamVisibilityEnum": ["joinable", "discoverable", "hidden"],
         "ProjectVisibilityEnum": ["joinable", "discoverable", "team_members"],
     },
+    "POSTPROCESSING_HOOKS": [
+        "drf_spectacular.hooks.postprocess_schema_enums",
+        "bugsink.api_schema.add_sentry_compatible_api",
+        "bugsink.api_schema.add_capability_documentation",
+    ],
 }
 
 BUGSINK_APPS = [
@@ -125,10 +140,18 @@ BUGSINK_APPS = [
 INSTALLED_APPS += BUGSINK_APPS
 
 AUTH_USER_MODEL = "users.User"
+SESSION_ENGINE = "bugsink.session_backend"
 
 TAILWIND_APP_NAME = 'theme'
 
 MIDDLEWARE = [
+    # NOTE: _most_ useful while building Bugsink; in the singleserver production setup the timings/counts of this
+    # middleware are not logged to a visible location; and this feature is undocumented. However, it _could_ prove
+    # useful in such contexts too, so I'm not going to put it behind a conditional. It comes first so that its timing
+    # and query count cover the full middleware chain.
+    'bugsink.middleware.PerformanceStatsMiddleware',
+
+    'bugsink.middleware.ContentSecurityPolicyMiddleware',
     "bugsink.middleware.ContentEncodingCheckMiddleware",
     'bugsink.middleware.SetRemoteAddrMiddleware',
     'bugsink.middleware.DisallowChunkedMiddleware',
@@ -137,9 +160,8 @@ MIDDLEWARE = [
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'verbose_csrf_middleware.CsrfViewMiddleware',
-    'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'bugsink.middleware.AuthenticationMiddleware',
 
-    'bugsink.middleware.AdminRequiresSettingMiddleware',
     'bugsink.middleware.LoginRequiredMiddleware',
 
     # note on ordering: we need request.user, so after AuthenticationMiddleware; and we're not tied to "before
@@ -148,11 +170,6 @@ MIDDLEWARE = [
 
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
-
-    # NOTE: _most_ useful while building Bugsink; in the singleserver production setup the timings/counts of this
-    # middleware are not logged to a visible location; and this feature is undocumented. However, it _could_ prove
-    # useful in such contexts too, so I'm not going to put it behind a conditional.
-    'bugsink.middleware.PerformanceStatsMiddleware',
 ]
 
 # Config of verbose_csrf_middleware.CsrfViewMiddleware: For Bugsink, there's never any intentional cross-scheme POSTing
@@ -239,7 +256,9 @@ DATABASES = {
     "snappea": {
         'ENGINE': 'bugsink.timed_sqlite_backend',
         'NAME': os.getenv("SNAPPEA_DATABASE_PATH", 'snappea.sqlite3'),  # NOTE: read the above comment
-        # 'TEST': {  postponed, for starters we'll do something like SNAPPEA_ALWAYS_EAGER
+        'TEST': {
+            'NAME': os.getenv("TEST_SNAPPEA_DATABASE_PATH", 'test.snappea.sqlite3'),
+        },
         'OPTIONS': {
             'timeout': 5,
         },

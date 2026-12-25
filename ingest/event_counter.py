@@ -4,6 +4,7 @@ from django.db.models import Min
 
 from bugsink.period_utils import add_periods_to_datetime, sub_periods_from_datetime
 from bugsink.utils import assert_
+from bugsink.query_checks import ignore_n_plus_one
 
 
 def filter_for_periods(qs, period_name, nr_of_periods, now):
@@ -13,6 +14,8 @@ def filter_for_periods(qs, period_name, nr_of_periods, now):
     return qs.filter(digested_at__gte=sub_periods_from_datetime(now, nr_of_periods, period_name))
 
 
+# This counting code has been heavily profiled; its query strategy is exempt as a whole.
+@ignore_n_plus_one()
 def get_total_events_in_period(qs_for_period, add_for_current=0):
     # We have indexes on digested_at prefixed with either (nothing, project, issue) which makes this efficient.
     # project_digest_order is the tie-breaker and makes tests make sense; it is assumed to not be necessarily part
@@ -49,6 +52,7 @@ def count_for_thresholds(qs, now, thresholds, add_for_current=0):
     return counts
 
 
+@ignore_n_plus_one()
 def state_for_threshold(qs_for_period, now, total_events_in_period, threshold):
     assert_(now.tzinfo == timezone.utc)
     period_name, nr_of_periods, gte_threshold = threshold
@@ -104,7 +108,11 @@ def check_for_thresholds(qs, now, thresholds, add_for_current=0):
     # This is, in the light of evictions (and deletions), an approximation only. We'll leave the proof of why and how
     # much better than counting events this is as an exercise to the reader. If we ever want to go even more precise,
     # we'll have to move to a bucketing counting scheme rather than rolling counters.
-
+    #
+    # The hourly usage buckets in events.usage are intentionally not used for quota enforcement because [1] they cannot
+    # express the 5-minute quota (sub-hour), and using hour-sized buckets for rolling quota would introduce step changes
+    # causing spikes in evens-acceptance at the full hour (bucket boundary).
+    #
     # we only allow UTC, and we generally use Django model fields, which are UTC, so this should be good:
     assert_(now.tzinfo == timezone.utc)
 

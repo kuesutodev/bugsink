@@ -1,53 +1,57 @@
 from django.conf import settings
 
-from django.contrib import admin
 from django.urls import include, path
 from django.contrib.auth import views as auth_views
 from django.views.generic import RedirectView, TemplateView
 
 from rest_framework import routers
-from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
+from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerSplitView
 
 from alerts.views import debug_email as debug_alerts_email
 from users.views import debug_email as debug_users_email
 from teams.views import debug_email as debug_teams_email
 from bugsink.app_settings import get_settings
-from users.forms import AdminAuthenticationForm
 from users.views import (
     BugsinkLoginView,
-    signup,
+    change_password,
     confirm_email,
-    resend_confirmation,
-    request_reset_password,
-    reset_password,
     preferences,
     remove_web3_address,
+    request_reset_password,
+    resend_confirmation,
+    reset_password,
+    signup,
     web3_challenge,
     web3_verify,
 )
 from ingest.views import download_envelope
 from files.views import chunk_upload, artifact_bundle_assemble, difs_assemble, api_root, api_catch_all
 from bugsink.decorators import login_exempt
+from bugsink.permissions import IsAuthTokenAuthenticated
 
+from alerts.api_views import MessagingServiceViewSet
 from events.api_views import EventViewSet
-from issues.api_views import IssueViewSet
+from issues.api_views import IssueCommentViewSet, IssueHistoryViewSet, IssueViewSet
 from projects.api_views import ProjectViewSet
 from releases.api_views import ReleaseViewSet
 from teams.api_views import TeamViewSet
 
 from .views import home, trigger_error, favicon, settings_view, silence_email_system_warning, counts, health_check_ready
+from .views import silence_remote_message
 from .debug_views import csrf_debug
 
 
-admin.site.site_header = get_settings().SITE_TITLE
-admin.site.site_title = get_settings().SITE_TITLE
-admin.site.index_title = "Admin"  # everyone calls this the "admin" anyway. Let's set the title accordingly.
-admin.site.login_form = AdminAuthenticationForm
+class CanonicalAPIRootView(routers.APIRootView):
+    permission_classes = [IsAuthTokenAuthenticated]
 
 
 api_router = routers.DefaultRouter()
+api_router.APIRootView = CanonicalAPIRootView
 api_router.register(r'events', EventViewSet)
+api_router.register(r'issue-comments', IssueCommentViewSet, basename='issue-comment')
+api_router.register(r'issue-history', IssueHistoryViewSet, basename='issue-history')
 api_router.register(r'issues', IssueViewSet)
+api_router.register(r'messaging-services', MessagingServiceViewSet, basename='messaging-service')
 api_router.register(r'projects', ProjectViewSet)
 api_router.register(r'releases', ReleaseViewSet)
 api_router.register(r'teams', TeamViewSet)
@@ -69,6 +73,7 @@ urlpatterns = [
     path("accounts/logout/", auth_views.LogoutView.as_view(template_name="users/logged_out.html"), name="logout"),
 
     path("accounts/preferences/", preferences, name="preferences"),
+    path("accounts/change-password/", change_password, name="change_password"),
     path("accounts/web3/challenge/", web3_challenge, name="web3_challenge"),
     path("accounts/web3/verify/", web3_verify, name="web3_verify"),
     path("accounts/web3/<int:address_id>/remove/", remove_web3_address, name="remove_web3_address"),
@@ -78,7 +83,8 @@ urlpatterns = [
 
     path("api/canonical/0/", include((api_router.urls, "api"), namespace="api")),
     path("api/canonical/0/schema/", SpectacularAPIView.as_view(), name="schema"),
-    path("api/canonical/0/schema/swagger-ui/", SpectacularSwaggerView.as_view(url_name="schema"), name="swagger-ui"),
+    path("api/canonical/0/schema/swagger-ui/",
+         SpectacularSwaggerSplitView.as_view(url_name="schema"), name="swagger-ui"),
 
     # these are sentry-cli endpoint for uploading; they're unrelated to e.g. the ingestion API.
     # the /api/0/ is just a hard prefix (for the ingest API, that position indicates the project id, but here it's just
@@ -110,10 +116,18 @@ urlpatterns = [
          RedirectView.as_view(url='/bsmain/auth_tokens/', permanent=False)),
 
     path('bsmain/', include('bsmain.urls')),
+]
 
-    path('admin/', admin.site.urls),
+for urlconf_module in get_settings().EXTRA_URLCONF_MODULES:
+    urlpatterns.append(path("", include(urlconf_module)))
 
+urlpatterns += [
     path('silence-email-system-warning/', silence_email_system_warning, name='silence_email_system_warning'),
+    path(
+        'silence-remote-message/<slug:message_id>/',
+        silence_remote_message,
+        name='silence_remote_message',
+    ),
     path('settings/', settings_view, name='settings'),
     path('counts/', counts, name='counts'),
     path('debug/csrf/', csrf_debug, name='csrf_debug'),

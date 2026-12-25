@@ -1,5 +1,552 @@
 # Changes
 
+## 2.7.3 (8 December 2026)
+
+* Fix a migration conflict when upgrading directly from 2.6.3 or older. See #656.
+
+## 2.7.2 (7 December 2026)
+
+### Upgrading from 2.6.3 or older
+
+Direct upgrades to 2.7.2 fail with a migration conflict. Upgrade to 2.7.1 and run `bugsink-manage migrate` before
+installing 2.7.2, or upgrade to 2.7.3. See #656.
+
+### Security
+
+Fix cross-site scripting in stack trace highlighting. Bugsink highlights source lines supplied in error events when it
+renders a stack trace. In affected versions, the highlighter can produce HTML that allows JavaScript to run when a
+Bugsink user views the affected stack trace.
+See [the security advisory](https://github.com/bugsink/bugsink/security/advisories/GHSA-w4rc-5wc8-89r8).
+
+Update Django in the Docker image to 5.2.20. Django 5.2.19 is affected by CVE-2026-132092, a potential SQL injection.
+We found no path that triggers it in Bugsink. See the
+[Django security advisory](https://www.djangoproject.com/weblog/2026/dec/02/security-releases/#cve-2026-132092-potential-sql-injection-in-range-and-in-lookups).
+
+### Backwards incompatible changes
+
+* Remove `FEATURE_MINIDUMPS`. Minidump ingestion, native debug-file uploads, and Cocoa symbolication are always enabled.
+  See #646.
+* Remove the Django admin and its `USE_ADMIN` setting. See #131.
+* Remove the old `convert_mariadb_uuids`, `fix_project_digest_order`, and `init_tags` upgrade commands. See #621.
+
+### Native crash reports
+
+Bugsink now uses uploaded dSYMs to add function names and source locations to Cocoa stack traces. See #644.
+
+Windows minidumps and PDB uploads now support debug IDs that include a PDB age. Linux minidump processing can now
+use uploaded ELF executables and libraries alongside separate debug files. See #597 and #560.
+
+### Smaller fixes
+
+* Use Ferrigments for stack trace highlighting. To keep stack traces responsive, render long lines and source that
+  exceeds the highlighting budget as plain text. See #542 and #648.
+* Set `UPLOAD_BASE_URL` to advertise a separate address for source-map and debug-file uploads. See #612.
+* Set a repository URL in project settings so CLI tools can match a local Git remote to a Bugsink project. See #631.
+* Fix slow upgrades on MySQL when migrating legacy source maps and debug files without a project. See #626.
+* Fix release sorting when events contain long semantic versions. See #624.
+* Renew retention when an existing debug file is registered for another project. See #638.
+* Reject chunk upload requests containing more than one chunk, matching the advertised limit. See #642.
+* Limit searches to 100 distinct tag filters and issue tag overviews to 100 keys. See #642.
+* Prevent concurrent messaging-service updates from restoring stale settings or delivery status. See #638.
+* Keep invitation links usable when they sign out a user on a different account. See #625.
+* Update the Python, Go, and JavaScript SDK setup examples. See #632 and #637.
+
+## 2.7.1 (26 November 2026)
+
+### Security
+
+Restrict personal-token project reads to accepted project members and superusers. This prevents disclosure of DSNs and
+configuration through Discoverable visibility or team membership alone. See `dc8482e5` (GHSA-m72h-p6wv-38f7).
+
+### Smaller fixes
+
+* Fix decompression failures during gzip and deflate uploads, including `UnboundLocalError` in gzipped chunk uploads,
+  by updating `zlib-rust` to 0.6.9.post1. See `fb0bf4a5`.
+* Restore absolute chunk-upload URLs, fixing "Invalid URL" errors with `@sentry/vite-plugin`. See #612.
+* Update the PostgreSQL Compose example to PostgreSQL 18. See #614.
+
+## 2.7.0 (25 November 2026)
+
+### Security
+
+#### Account recovery
+
+Deactivated users can no longer reactivate themselves through password reset or email confirmation. Deactivation now
+removes their credentials and memberships and invalidates existing sessions. See `39cb2470` (GHSA-g4f5-xhw6-7mwm).
+
+Password and email address changes now invalidate outstanding email links. Password-reset forms keep the token out of
+the URL and prohibit caching. See `527bf252`, `f50eed17` and `d4c16cc1`.
+
+Submitted passwords and messaging-service credentials are now marked sensitive in Django error reports. See `3153617c`.
+
+#### Alerts and webhooks
+
+Keep webhook URLs and Telegram bot tokens out of the Snappea queue and task-start logs. See #609.
+
+Limit how much Bugsink reads from webhook responses, reject compressed responses, and skip automatic encoding
+detection. This reduces exposure to malicious webhook endpoints. See `60c8e15e` and `0f887dac`.
+
+#### Upload decompression
+
+Replace C-based zlib decompression with `zlib-rust` for gzip, deflate and ZIP uploads to reduce security risks.
+See #587.
+
+### Backwards incompatible changes
+
+* Previously uploaded sourcemaps and native debug files must now belong to a project. The upgrade assigns remaining
+  projectless uploads where possible and removes those it cannot assign. This only affects uploads from before
+  Bugsink 2.2.0. See #595.
+* Existing inactive accounts are treated as deactivated, except for recent, unfinished signups with an unexpired
+  verification link. Their old credentials and memberships are removed; reactivating an account does not restore that
+  access. See `39cb2470`.
+* Remove the temporary fallback for legacy multi-part custom fingerprints. Some events with these fingerprints may
+  start a new issue instead of joining their old issue. See #452.
+
+### Messaging services API
+
+The canonical API can now list, add, edit and delete a project's messaging services, and send test messages.
+These endpoints require `projects:manage` access. See #577.
+
+### Project filtering
+
+Filter the global Issues page by one or more projects and bookmark the result. Returning from an issue preserves the
+selected projects, state, sort order and page. See #545.
+
+### Smaller fixes
+
+* Speed up source-map bundle processing and reduce the time it blocks other database writes. Reuploading files now
+  renews their retention. See #608.
+* Allow failed source-map and debug-file uploads to be retried after one minute. See #598.
+* Fix `sentry-cli` uploads when its configured Bugsink URL differs from `BASE_URL`. See #602.
+* Handle download filenames containing spaces or non-ASCII characters correctly. See #596.
+* Reject malformed envelope headers and discard malformed event JSON without raising unhandled exceptions.
+  See #603 and #605.
+* Fix multipart request handling while preserving upload size limits. See #573.
+* Avoid blocking database writes while validating webhook destinations in the UI. See #590.
+* Remove pip from the final Docker images after installation. See #611.
+* Update navigation icons and favicons to the new Bugsink logo. See #600.
+
+## 2.6.3 (6 November 2026)
+
+### Security
+
+Replace the C Brotli decoder with Rust-based `brotli-rs` to reduce security risks. See #566.
+Brotli decoding can now be disabled with `FEATURE_BROTLI=False` (`FEATURE_BROTLI=false` in Docker). See #568.
+
+### Installation messages
+
+Superusers can now receive and dismiss messages from Bugsink, such as upgrade notices, through the existing
+phonehome connection. See #177.
+
+### Smaller fixes
+
+* Speed up minidump processing by unwinding stacks only once, using `symalot`. See #576.
+* Keep debug files and source bundles that are still being used for minidumps from expiring. See #571.
+* Report source-map upload status and assembly failures to `sentry-cli`. See #563.
+* Allow upload chunks to use object storage instead of the database. See #575.
+* Reduce file cleanup batches to shorten database write transactions. See #574.
+* Reject incomplete gzip and deflate request bodies. See #567.
+
+## 2.6.2 (22 October 2026)
+
+### Security
+
+#### Artifact assembly loads chunks before checking their combined size
+
+Fix: reject oversized artifact uploads before loading their chunks into memory.
+
+An API token with `debug-files:upload` access could previously cause excessive memory use during source-map uploads.
+The assembled-file size check ran after loading the chunks. This fix also applies when experimental minidump support is
+disabled.
+
+See [the security advisory](https://github.com/bugsink/bugsink/security/advisories/GHSA-f8c4-h8vr-rh5v).
+
+#### Artifact bundle ZIP parsing can exhaust memory
+
+Fix: limit decompressed artifact-bundle manifests to 50 MiB (or `MAX_FILE_SIZE`, if lower).
+
+Manifests previously used the much larger general file-size limit, allowing an authorized uploader to cause excessive
+memory use with a highly compressed manifest.
+
+Artifact-bundle ZIP entries must now use Stored or DEFLATE compression. Rejecting BZIP2 and LZMA avoids decompressor
+memory-exhaustion bugs on affected Python versions, even when Bugsink limits how many decompressed bytes it reads.
+
+See [the security advisory](https://github.com/bugsink/bugsink/security/advisories/GHSA-mcpx-frgv-p228).
+
+#### Docker certificate trust stores affected by the eMudhra CA incident
+
+Fix: update certificate trust stores following the eMudhra/emSign CA incident.
+
+Bugsink now requires `certifi>=2026.10.19`. Docker builds also install pip 26.2.2 from a hash-verified wheel before
+downloading packages and refresh the system CA bundle. Recreate running containers from the updated image to apply
+these changes. See #559 and the [Python Packaging incident guidance](https://discuss.python.org/t/109576).
+
+See [the security advisory](https://github.com/bugsink/bugsink/security/advisories/GHSA-2r4m-8qhq-j364).
+
+### Backwards incompatible changes
+
+Python 3.10 is no longer supported. Bugsink now requires Python 3.11 or newer. Docker users do not need to change their
+host's Python installation. See #199.
+
+### Canonical API
+
+* Search issues and events using the same query syntax as the UI, and filter issues by state. See #558.
+* List issues across accessible projects in one request, and look up an event by its SDK event ID and project. See #558.
+* Retrieve issue history, including state changes, comments and author names, with cursor pagination. See #554.
+* Retrieve an issue's tag counts and grouping keys, and hourly event counts for issues and projects. See #558.
+* Include release information and mute conditions in issue responses and custom webhook payloads. See #558.
+* Document search syntax and friendly issue IDs in the API schema. See #558.
+
+### Experimental minidumps
+
+Minidump support remains experimental and requires `FEATURE_MINIDUMPS`.
+It got the following improvements in this release:
+
+* Apply `MAX_ATTACHMENT_SIZE` to direct minidump uploads, whether compressed or uncompressed, and reject oversized
+  requests with HTTP 413. The limit covers the whole decompressed multipart request, including fields and overhead.
+  `MAX_ATTACHMENT_SIZE` is now also configurable through the Docker environment.
+* Check installation and project quotas before accepting direct minidump uploads.
+* Limit decompressed source-context files to 10 MiB by default, configurable with `MAX_SOURCE_CONTEXT_FILE_SIZE`.
+  Omit source context when a file exceeds the limit. See #555.
+* Avoid unnecessary source-bundle manifest parsing by Symbolic, and only read Stored or DEFLATE ZIP entries when
+  extracting source context.
+* Parse minidumps before entering the database write transaction. Reuse debug files across matching stack frames and
+  release their contents after use, reducing repeated reads, parsing and memory use.
+* Assemble debug files in background tasks, with upload status available to `sentry-cli` while it polls for completion.
+* Fix direct minidump ingestion and avoid processing minidump-only envelopes twice. See #532.
+
+### Smaller fixes
+
+* Support source context in sectioned source maps, and match source-map debug images using a frame's `abs_path` before
+  falling back to `filename`. This fixes matching for Cloudflare Workers events. See #550 and #553.
+* Keep uploaded chunks available for other files that share them, instead of deleting them after the first assembly.
+  Chunks are removed by age-based cleanup. See #546.
+* Shed already-queued, over-quota events before entering the database write transaction, and move event schema
+  validation outside that transaction. See #494 and #557.
+* Handle multipart uploads with Chunked Transfer-Encoding under Gunicorn, rather than treating their files as absent.
+* Enforce the 1,000,000-byte body-size limit for uncompressed multipart requests when `API_LOG_UNIMPLEMENTED_CALLS` is
+  enabled. Oversized requests now receive HTTP 413. This debug logging option is disabled by default.
+* Make tag values clickable filters that narrow the current search, and add clear buttons to search fields. See #527
+  and #538.
+* Show whether events are arriving on SDK setup pages. See #531.
+* Add copy buttons next to auth tokens. See #525.
+* Ask for confirmation before leaving a team, and prevent its last accepted admin from leaving. See #534.
+* Refuse email delivery to `@bugsink.com` recipients, avoiding accidental notifications to the Bugsink maintainers.
+  See #536.
+* Reject conflicting reuse of event IDs without raising an unhandled exception, and tolerate malformed stacktrace
+  frame containers. See #537 and #533.
+* Keep Tailwind's development watcher output consistent with production builds and update development-only npm
+  dependencies. See #539, #541, #547 and #556.
+
+## 2.6.1 (25 September 2026)
+
+### Smaller fixes
+
+* Fix Snappea memory growth after source-map uploads by counting database queries without retaining their contents, and
+  avoid loading duplicate uploaded files into memory. See #523.
+* Allow project-bound API tokens with `projects:read` to list and retrieve their bound project. See #520.
+* Fix server errors on the canonical API root and on `OPTIONS` requests made with valid API tokens. See #516.
+
+## 2.6.0 (15 September 2026)
+
+### Scoped API tokens
+
+Users can now create personal API tokens that follow their current permissions, optionally limited to one project.
+Each token has an explicit set of capabilities, such as reading issues, triaging them or uploading debug files.
+Superusers can also create service tokens for integrations that should operate independently of a user account.
+These limits are enforced in both the canonical and Sentry-compatible APIs, and endpoint requirements are included
+in the OpenAPI documentation. See #216.
+
+Existing tokens keep their full installation-wide access after upgrading. Tokens can be revoked from the token list.
+
+### Request-URL search
+
+Issue and event searches can now filter by request URL, for example `url:"https://example.org/checkout"`. URLs are stored
+as tags for newly ingested events, with query strings and fragments removed so equivalent pages share a value.
+See #269.
+
+### Alert destinations
+
+Alerts can now be sent to Google Chat spaces using incoming webhooks. See #326.
+
+### Smaller fixes
+
+* Show newest events first in an issue's event list, including filtered results, see #485.
+* Show friendly issue IDs in project issue lists, see #509.
+* Apply Docker SMTP environment settings when `EMAIL_BACKEND` is explicitly configured, and allow `EMAIL_LOGGING`
+  independently of SMTP configuration. Selecting SMTP without `EMAIL_HOST` now uses localhost with port 587 and TLS
+  by default. See #502.
+* Tell SDKs to stop sending unsupported transaction and span data, reducing unnecessary ingestion traffic, see #500.
+* Parse quoted search terms consistently, including colons in values and escaped quotes, see #501.
+* Prevent project updates through the canonical API from moving a project to another team, see #216.
+* Update Gunicorn to 26.2, Django REST Framework to 3.18 and Pygments to 2.21, see #498, #486 and #489.
+
+## 2.5.1 (31 August 2026)
+
+### Backwards incompatible changes
+
+Some _very ancient_ migration files, long since squashed and replaced, have been removed. In the unlikely event that
+you are running a pre-1.2.0 release and have not yet run migrations, you will need to upgrade to any release from 1.2.0
+to 2.5.0 and run migrations before upgrading to 2.5.1 or later. See #470.
+
+### Security
+
+Fix: enforce the configured lifetime for email verification, password-reset and new-user setup links.
+
+The lifetime setting is expressed in seconds but was interpreted as days, so unused links remained valid far beyond
+their configured expiry. Bugsink now expires them after the configured number of seconds. See:
+
+https://github.com/bugsink/bugsink/security/advisories/GHSA-4f45-qmjf-82cv
+
+Fix: reject webhook targets with non-global IPv4 addresses embedded in IPv6 destinations.
+
+On installations with NAT64 routing, a project admin could use a globally classified IPv6 address that translated to
+a private, loopback or link-local IPv4 destination. Bugsink now applies the global-address requirement to IPv4
+addresses embedded in standard IPv6 transition formats. See:
+
+https://github.com/bugsink/bugsink/security/advisories/GHSA-qxqr-25p3-664q
+
+### Alert destinations
+
+Alerts can now be sent to Telegram, Microsoft Teams and custom webhook endpoints. Telegram supports channels, groups
+and topics, Microsoft Teams uses Power Automate Workflows, and custom webhooks receive a payload based on the canonical
+issue API. See #368, #433 and #461.
+
+### Stacktraces and log messages
+
+Log-message issues now use the actual message as their title instead of the generic "Log Message" label, including the
+formatted message when an SDK provides one. See #111 and #364.
+
+Stacktrace views now render thread-based stacktraces from message and log events, show multiple threads alongside
+exceptions, and support the deprecated top-level event stacktrace. See #471 and #482.
+
+### Smaller fixes
+
+* Accept events that do not specify a platform, see #474.
+* Remove the broken, Python-specific plain-text event view; the Markdown view remains available, see #473.
+* Only accepted team members can join team projects, and send issue alerts only to accepted, active members, see #481.
+* Hide raw exception details from production error responses when `MINIMIZE_INFORMATION_EXPOSURE` is enabled, see
+  #481.
+* Parse `USE_ADMIN` as a boolean in Docker settings, so values such as `False` no longer enable it, see #481.
+* Clean up minidump files from minidump-only envelopes, see 5b09ae57.
+* Correct the artifact-upload authentication error message to name the expected Bearer scheme, see #488.
+* Update `fastjsonschema` to 2.22, see #476.
+* Simplify development by keeping events in the database instead of an event filestore, see 14f24309.
+* Update development-only Tailwind dependencies and keep pre-commit builds in sync with the lockfile, see 03e33bec and
+  f50c0dd8.
+
+## 2.5.0 (21 July 2026)
+
+### Improved issue grouping
+
+New projects now use a grouping mechanism that ignores variable values such as IDs and IP addresses in exception and
+log messages. This keeps repeated occurrences together more reliably. Grouping mechanisms are now versioned: existing
+projects stay on the previous mechanism until a project-admin opts in, with a 30-day transition period to avoid
+splitting existing issues. See #255, #440, #441, #448 and #451.
+
+If you wish to convert an existing project to the new grouping mechanism, you can do so from the project settings page.
+
+### Issues across projects
+
+The new global issue list lets users triage issues across all projects they can access, including the usual state
+filters and bulk actions. Project and global issue lists can also be sorted by lifetime event count, making the
+highest-impact issues easy to find. The canonical API supports the same event-count ordering. See #190, #260, #457 and
+#469.
+
+### Self-hosted administration
+
+Installations without email delivery can now show invite links for manual sharing. Admins can generate set-password
+links from the command line, users can change their own passwords, and DSNs have copy buttons. Docker deployments can
+also configure `EMAIL_BACKEND` directly, including Django's dummy backend to disable email deliberately. See #78, #247,
+#333, #365, #453 and #456.
+
+### Smaller fixes
+
+* Add Go SDK setup instructions, see #450.
+* Show "many issues" instead of looking empty when an exact project issue count would be too expensive, see #455.
+* Clarify ingest-directory vacuum output and clean up stale minidump ingest files, see #454.
+* Fix Snappea statistics with Django 5.2's UTC handling, link issue tag summaries to filtered events, and shorten long
+  "seen in releases" lists, see #459.
+* Show column numbers in stacktraces, see #414 and #466.
+* Add cleanup of issues whose stored events have all been removed, see #138 and #468.
+* Use consistent page headings across project, team and settings pages, see #467.
+* Update development-only Tailwind dependencies, see c0c8e752.
+* Email delivery now has a configurable hourly limit, defaulting to 60, so repeated alerts cannot quietly monopolize task
+  workers. Recent email failures are surfaced as a system warning. See #458.
+* Users with unaccepted invitations no longer have project, issue or event access. See #437
+* Auth tokens are masked in the list view until explicitly revealed. See #457 and #460.
+* Project names now only need to be unique within a team, so different teams can use natural names such as "Backend" or
+  "API" independently. See #464.
+
+## 2.4.0 (10 July 2026)
+
+### Backwards incompatible changes
+
+Fail to start when `PID_FILE` is configured to be in a directory not owned by the process running gunicorn/snappea
+(typically: the `bugsink` user). The reason for this is: extra defense in depth, as per #174.
+
+Ensure that `PID_FILE` is either `None` (recommended in systemd setups, i.e. recommended in the recommended case) or, if
+you must, in file in a directory "one level deep" (e.g. `/tmp/snappea/snappea.pid` or `{base_path}/snappea/snappea.pid`)
+
+Otherwise you'll get a B108SecurityError ("Target path owned by uid other than me: ...")
+
+See #195, #196
+
+### Security
+
+Fix: prevent DNS rebinding bypasses in outbound webhook protection.
+
+A project admin who controlled webhook DNS responses could make the policy check see an allowed public IP while the
+actual HTTP request connected to a blocked internal destination. Bugsink now pins each webhook send to the validated DNS
+result while preserving normal Host/SNI behavior. See:
+
+https://github.com/bugsink/bugsink/security/advisories/GHSA-w589-2ffr-2prv
+
+### Sparklines / Trends
+
+Project and issue lists now show compact 24h event-volume trends. Sparkline bucket boundaries respect the installation
+timezone, and y-axis labels now use nicer count-oriented steps with a floor of 10 for low-volume charts. See #444,
+#445 and #447.
+
+### Issue resolution
+
+Resolved issues can be reopened manually. The Resolve controls also support a plain "Resolve" flow and resolve-by-current
+release when observations already exist. See #431 and #436.
+
+### Smaller fixes
+
+* Fix AuthToken description edits applying to the wrong token, see #424.
+* Use the ready endpoint in the sample Compose healthcheck, see #426.
+* Reduce Docker image size, see #430.
+* Improve invalid payload handling in envelope and deprecated `/store/` ingest paths, see #435.
+
+## 2.3.1 (30 June 2026)
+
+* Decode percent-encoded components from `DATABASE_URL` after parsing (See #423)
+* Return 404 for malformed API lookups (in markdown view)
+
+## 2.3.0 (23 June 2026)
+
+### CSP reports
+
+Add native support for CSP violation reports via a new `/api/<project_pk>/security/` endpoint, compatible with the
+`report-uri` directive browsers emit. Reports are translated into events and pushed through the existing envelope
+pipeline, grouped by `(effective-directive, blocked-uri)`, see #371.
+
+### Sparklines
+
+Issue event pages now show a 28-day event-volume sparkline. The sparkline is backed by hourly event-count buckets, so
+regular page views do not need to rescan the event table. Bars can be clicked to jump to an event in that time bucket,
+see #417 and #420.
+
+### Smaller fixes
+
+* Show full exception values on stacktrace pages, see #412.
+* Include Bugsink's Sentry-compatible API surface in the OpenAPI schema, see #413.
+* Return `{"id": ...}` from the `/envelope/` endpoint, see #396.
+* Update the Docker run command in the README, see #415.
+
+## 2.2.2 (4 June 2026)
+
+### Security
+
+Fix: cap the number of tags stored per event.
+
+Events with very many tags could keep the single write transaction busy for longer than intended during digestion.
+Bugsink now stores at most `MAX_EVENT_TAGS` tags per event, defaulting to 100.
+
+https://github.com/bugsink/bugsink/security/advisories/GHSA-5x67-j5xg-c5gj
+
+### Smaller fixes
+
+* Show project slugs as read-only on project settings pages, see #402.
+
+## 2.2.1 (22 May 2026)
+
+### API
+
+* Add issue actions to the canonical API, see #214 and #401.
+* Add canonical API issue comment creation, see #352 and #401.
+* Accept issue friendly IDs in the canonical API, see #389 and #401.
+* Improve OpenAPI endpoint docs, see #390 and #401.
+* Use Bugsink's version as the OpenAPI spec version, see #307.
+
+### Smaller fixes
+
+* Fix long module names overlapping version values on event detail pages, see #377 and #382.
+* Validate `CREATE_SUPERUSER` email addresses and use the email as username in Docker server-start setup, see #394.
+* Development server: do not send email by default, see d6d5190441b3.
+* Docker: disable Gunicorn's unused control socket, see #405.
+* Sourcemap uploads without a project slug now log server-side context before returning `400`, see #404 and #408.
+
+## 2.2.0 (21 May 2026)
+
+### Security
+
+Fix: scope issue actions and event lookups to the authorized project/issue.
+
+A project member who knew UUIDs from another project could use some issue-list
+bulk actions and issue event views through a project or issue they were allowed
+to access. These views now require the selected issues/events to belong to the
+authorized parent. See:
+
+https://github.com/bugsink/bugsink/security/advisories/GHSA-g5vc-q7qc-v939
+https://github.com/bugsink/bugsink/security/advisories/GHSA-vx2f-6m6h-9frf
+
+Fix: scope sourcemap and minidump debug-file metadata to projects.
+
+Sourcemap and debug-file IDs are client-provided and were previously resolved
+globally. That could let events in one project use uploaded debug metadata from
+another project. Newly uploaded files now store project information and lookup
+prefers project-scoped metadata. Already-uploaded legacy sourcemaps/debug files
+keep working through a fallback. See:
+
+https://github.com/bugsink/bugsink/security/advisories/GHSA-5389-f7vh-wxj8
+
+### Smaller fixes
+
+* Fix health-check `ALLOWED_HOSTS`-ignore, see #140, #397
+* Generate an `event_id` on `/store/` when the SDK does not send one, see #383.
+* Refresh issue title fields on every event digest, see #378.
+* Include ingest-dir cleanup in the `vacuum` command and warn about stale ingest-dir files, see 772fb1a9bff6 and
+  1ee34c574b7d.
+* Add more verbose output to file vacuuming, see #372.
+* Broaden phonehome triggers and avoid unnecessary queueing, see 2f76eacfbf68.
+* Fix API catch-all logging for non-JSON bodies, see d13e5eff132b.
+* Ensure `release` is a string before ingesting, see 374914c96f62.
+* Fix direct minidump endpoint calls, see 5324d802cc50.
+
+### Upgrading
+
+Sourcemap uploads should include a meaningful project slug. Existing unscoped
+sourcemaps keep working, but installations that prefer to remove that fallback
+can run `delete_legacy_sourcemaps` and re-upload sourcemaps with project slugs.
+
+## 2.1.3 (2 May 2026)
+
+### Security
+
+Fix: harden webhook URL validation parsing and reject non-RFC characters.
+
+In some malformed URLs, Python’s standard URL parser (urllib) and the HTTP
+client stack (requests / urllib3) do not agree on which host is actually being
+targeted. That could allow a webhook URL to pass Bugsink’s outbound-host checks
+while the actual HTTP request is sent somewhere else. See:
+
+https://github.com/bugsink/bugsink/security/advisories/GHSA-fp53-qcf8-2xx2
+
+### Smaller fixes
+
+* Add issue-level markdown, see #334.
+* Fix installation quota counting across projects, see #359.
+* When vacuuming files, don't load them in memory, and allow long-running totals queries, see #363, #373 and #372.
+* Refuse to send email as something@bugsink.com for self-hosters, see 3ff3a6fbeb6d.
+* Fix `MultipleObjectsReturned` when user has unaccepted project memberships, see 653be6968f6e.
+* Cleanup lingering files for `MAX_EVENT_SIZE` overshoots, see #370.
+* Fix some `.get(context, {})` usages and an exception-path double-exception, see #369.
+* Upgrade `gunicorn` requirement from `==25.1.*` to `==25.3.*`, see 2d5e0071cf66.
+* Upgrade monofy, see #367.
+
 ## 2.1.2 (11 April 2026)
 
 * Add stored file count and byte caps, see #355
