@@ -960,3 +960,20 @@ class Web3AuthTestCase(TransactionTestCase):
             {"challenge_id": sol_challenge["challenge_id"], "signature": valid_sig, "next": 12345},
         )
         self.assertEqual(400, bad_next.status_code)
+
+    def test_password_reset_does_not_enumerate_web3_linked_users_or_issue_tokens(self):
+        user = User.objects.create_user(
+            username="linked@example.com", email="linked@example.com", password="OldPassword2026!"
+        )
+        Web3Address.objects.create(
+            user=user,
+            chain="evm",
+            address=self.evm_account.address,
+            normalized_address=self.evm_account.address,
+            is_allowed=True,
+        )
+
+        resp = self.client.post(reverse("request_reset_password"), {"email": user.email})
+        self.assertEqual(200, resp.status_code)
+        self.assertNotContains(resp, "web3")
+        self.assertFalse(EmailVerification.objects.filter(user=user).exists())

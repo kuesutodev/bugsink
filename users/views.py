@@ -453,6 +453,9 @@ def request_reset_password(request):
             if not user.is_active or user.is_deactivated:
                 raise Http404("Cannot reset the password of an inactive account.")
 
+            if user.web3_addresses.filter(is_allowed=True).exists():
+                return render(request, "users/reset_password_email_sent.html", {"email": user.username})
+
             # We reuse email-verification tokens for password resets and initial password setup after invitations.
             # Both use mailbox access to prove account ownership.
             verification = EmailVerification.objects.create(user=user, email=user.username)

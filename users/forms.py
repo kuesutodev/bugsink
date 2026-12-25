@@ -144,9 +144,6 @@ class RequestPasswordResetForm(forms.Form):
             # user-friendliness. see https://news.ycombinator.com/item?id=33718202
             raise ValidationError("This email is not registered.")
 
-        if admin_uses_web3(User.objects.get(username=email)):
-            raise ValidationError("This account uses web3 login.")
-
         return email
 
 
