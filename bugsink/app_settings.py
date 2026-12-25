@@ -103,6 +103,7 @@ DEFAULTS = {
     "MINIMIZE_INFORMATION_EXPOSURE": False,
     "PHONEHOME": True,
     "WEB3_ONLY_AUTH": False,
+    "WEB3_ALLOWLIST_PATH": None,
     # Webhook outbound policy:
     # * open            : allow by default unless denied
     # * allowlist_only  : deny by default unless allow-matched

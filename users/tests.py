@@ -1029,3 +1029,25 @@ class Web3AuthTestCase(TransactionTestCase):
             call_command("create_set_password_link", member.username)
         with self.assertRaises(CommandError):
             call_command("send_welcome_email", email=member.email, reason="Test")
+
+    def test_sync_web3_allowlist_rejects_missing_or_empty_files_unless_explicit(self):
+        Web3Address.objects.create(
+            chain="evm",
+            address=self.evm_account.address,
+            normalized_address=self.evm_account.address,
+            is_allowed=True,
+        )
+
+        with self.assertRaises(CommandError):
+            call_command("sync_web3_allowlist", path="/nonexistent/allowlist.txt")
+        self.assertTrue(Web3Address.objects.get(normalized_address=self.evm_account.address).is_allowed)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+            f.write("# only comments\n\n")
+            f.flush()
+            with self.assertRaises(CommandError):
+                call_command("sync_web3_allowlist", path=f.name)
+            self.assertTrue(Web3Address.objects.get(normalized_address=self.evm_account.address).is_allowed)
+
+            call_command("sync_web3_allowlist", path=f.name, allow_empty=True, stdout=StringIO())
+            self.assertFalse(Web3Address.objects.get(normalized_address=self.evm_account.address).is_allowed)

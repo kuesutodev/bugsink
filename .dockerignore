@@ -1,0 +1,34 @@
+# Python / caches
+*.pyc
+__pycache__/
+.coverage
+.ruff_cache/
+
+# Virtual environments & local builds
+.env
+.venv/
+bin/
+include/
+lib/
+lib64
+pyvenv.cfg
+share/
+dist/
+bugsink*.tar
+
+# Local configuration & secrets (keep out of intermediate image layers)
+bugsink_conf.py
+bugsink/settings/personal/*.py
+allowlist.txt
+
+# Local databases & storage
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+filestorage/
+collectedstatic/
+
+# Node / Tailwind build dependencies
+node_modules/
+theme/static_src/node_modules/
+tools/js-tests/node_modules/

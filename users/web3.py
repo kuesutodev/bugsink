@@ -77,13 +77,18 @@ def parse_allowlist_line(line):
     return normalize_web3_address(Web3Address.CHAIN_SOL, line)
 
 
-def sync_web3_allowlist(path=None):
-    path = path or settings.BASE_DIR / "allowlist.txt"
-    if not os.path.exists(path):
-        return 0
+def sync_web3_allowlist(path=None, *, allow_empty=False):
+    path = (
+        path
+        or get_settings().WEB3_ALLOWLIST_PATH
+        or os.getenv("WEB3_ALLOWLIST_PATH")
+        or (settings.BASE_DIR / "allowlist.txt")
+    )
+    if not os.path.isfile(path):
+        raise ValidationError(f"Allowlist file not found: {path}")
 
     seen = set()
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         for nr, line in enumerate(f, start=1):
             try:
                 parsed = parse_allowlist_line(line)
@@ -95,6 +100,9 @@ def sync_web3_allowlist(path=None):
 
             chain, normalized_address = parsed
             seen.add((chain, normalized_address))
+
+    if not seen and not allow_empty:
+        raise ValidationError("Allowlist is empty; pass --allow-empty to revoke all web3 addresses")
 
     with immediate_atomic():
         Web3Address.objects.update(is_allowed=False)
