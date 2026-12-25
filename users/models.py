@@ -152,7 +152,7 @@ class Web3LoginChallenge(models.Model):
     purpose = models.CharField(max_length=10, choices=PURPOSE_CHOICES)
     domain = models.CharField(max_length=255, default="")
     client_binding = models.CharField(max_length=64, default="")
-    nonce = models.CharField(max_length=64, default=secrets.token_urlsafe)
+    nonce = models.CharField(max_length=64, unique=True, default=secrets.token_urlsafe)
     message = models.TextField()
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField()

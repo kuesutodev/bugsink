@@ -29,7 +29,7 @@ from projects.models import Project, ProjectMembership, ProjectRole
 from teams.models import Team, TeamMembership, TeamRole
 
 from .forms import PreferencesForm
-from .models import EmailVerification, Web3Address
+from .models import EmailVerification, Web3Address, Web3LoginChallenge
 from .web3 import parse_allowlist_line, sync_web3_allowlist
 
 
@@ -609,12 +609,12 @@ class Web3AuthTestCase(TransactionTestCase):
         self.assertEqual(200, verify_resp.status_code)
         self.assertEqual(reverse("home"), verify_resp.json()["redirect_url"])
 
-        # Replaying the same challenge fails.
+        # Replaying the same challenge after login fails (CSRF rotation + spent nonce guard).
         replay_resp = self._post_json(
             reverse("web3_verify"),
             {"challenge_id": challenge_data["challenge_id"], "signature": signed.signature.hex()},
         )
-        self.assertEqual(400, replay_resp.status_code)
+        self.assertEqual(403, replay_resp.status_code)
 
         # Deactivated user cannot log in via Web3.
         web3_user = User.objects.get(pk=self.client.session["_auth_user_id"])
@@ -768,3 +768,59 @@ class Web3AuthTestCase(TransactionTestCase):
         # Deactivating a Web3 user detaches linked Web3Address records.
         web3_user.deactivate()
         self.assertIsNone(Web3Address.objects.get(normalized_address=self.evm_account.address).user_id)
+
+    def test_stateless_challenge_issues_zero_db_queries_and_prunes_expired_nonces(self):
+        Web3Address.objects.create(
+            chain="evm",
+            address=self.evm_account.address,
+            normalized_address=self.evm_account.address,
+            is_allowed=True,
+        )
+        expired_row = Web3LoginChallenge.objects.create(
+            chain="evm",
+            address=self.evm_account.address,
+            normalized_address=self.evm_account.address,
+            purpose="login",
+            nonce="expired-spent-nonce",
+            message="old",
+            expires_at=timezone.now() - timedelta(minutes=1),
+            used_at=timezone.now() - timedelta(minutes=6),
+        )
+
+        self.client.get(reverse("login"))
+        with self.assertNumQueries(0):
+            challenge_resp = self._post_json(
+                reverse("web3_challenge"),
+                {"chain": "evm", "address": self.evm_account.address, "purpose": "login"},
+            )
+        self.assertEqual(200, challenge_resp.status_code)
+        self.assertEqual(1, Web3LoginChallenge.objects.count())
+
+        # Tampered challenge token is rejected without DB mutation.
+        challenge_data = challenge_resp.json()
+        tampered = self._post_json(
+            reverse("web3_verify"),
+            {"challenge_id": challenge_data["challenge_id"] + "tamper", "signature": "0x00"},
+        )
+        self.assertEqual(400, tampered.status_code)
+
+        # Valid redemption records the spent nonce and prunes expired spent rows.
+        pre_login_csrf = self.client.cookies["csrftoken"].value
+        sig = self.evm_account.sign_message(encode_defunct(text=challenge_data["message"]))
+        verify_resp = self._post_json(
+            reverse("web3_verify"),
+            {"challenge_id": challenge_data["challenge_id"], "signature": sig.signature.hex()},
+        )
+        self.assertEqual(200, verify_resp.status_code)
+        self.assertFalse(Web3LoginChallenge.objects.filter(pk=expired_row.pk).exists())
+        self.assertEqual(1, Web3LoginChallenge.objects.count())
+
+        # Even if an attacker replays with the original pre-login cookie jar, the spent nonce rejects it.
+        replay_client = Client()
+        replay_client.cookies["csrftoken"] = pre_login_csrf
+        nonce_replay = replay_client.post(
+            reverse("web3_verify"),
+            data=json.dumps({"challenge_id": challenge_data["challenge_id"], "signature": sig.signature.hex()}),
+            content_type="application/json",
+        )
+        self.assertEqual(400, nonce_replay.status_code)

@@ -1,8 +1,10 @@
 import base64
 import binascii
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 import hashlib
 import os
+import secrets
 from urllib.parse import urlsplit
 
 import base58
@@ -15,6 +17,7 @@ from nacl.signing import VerifyKey
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.hashers import make_password
+from django.core import signing
 from django.core.exceptions import ValidationError
 from django.db.models import Q
 from django.utils import timezone
@@ -162,9 +165,32 @@ def challenge_matches_request(challenge, request, domain):
     return constant_time_compare(challenge.client_binding, web3_client_binding(request))
 
 
+WEB3_CHALLENGE_TTL_SECONDS = 300
+WEB3_CHALLENGE_SIGNING_SALT = "users.web3.challenge"
+
+
+class ExpiredWeb3ChallengeError(ValidationError):
+    pass
+
+
+@dataclass(frozen=True)
+class StatelessWeb3Challenge:
+    chain: str
+    normalized_address: str
+    purpose: str
+    domain: str
+    uri: str
+    client_binding: str
+    user_id: int | None
+    nonce: str
+    issued_at: datetime
+    expires_at: datetime
+    message: str
+
+
 def build_challenge_message(chain, address, purpose, nonce, *, domain, uri, issued_at=None, expires_at=None):
     issued_at = issued_at or timezone.now()
-    expires_at = expires_at or (issued_at + timedelta(minutes=5))
+    expires_at = expires_at or (issued_at + timedelta(seconds=WEB3_CHALLENGE_TTL_SECONDS))
     return "\n".join([
         "Bugsink web3 authentication",
         f"Domain: {domain}",
@@ -178,11 +204,11 @@ def build_challenge_message(chain, address, purpose, nonce, *, domain, uri, issu
     ])
 
 
-def create_challenge(chain, address, purpose, *, domain, uri, client_binding="", user=None):
+def create_challenge(chain, address, purpose, *, domain, uri, client_binding="", user_id=None):
     chain, normalized_address = normalize_web3_address(chain, address)
-    nonce = Web3LoginChallenge._meta.get_field("nonce").get_default()
+    nonce = secrets.token_urlsafe(32)
     issued_at = timezone.now()
-    expires_at = issued_at + timedelta(minutes=5)
+    expires_at = issued_at + timedelta(seconds=WEB3_CHALLENGE_TTL_SECONDS)
     message = build_challenge_message(
         chain,
         normalized_address,
@@ -193,17 +219,90 @@ def create_challenge(chain, address, purpose, *, domain, uri, client_binding="",
         issued_at=issued_at,
         expires_at=expires_at,
     )
-    return Web3LoginChallenge.objects.create(
-        user=user,
+    token = signing.dumps(
+        {
+            "c": chain,
+            "a": normalized_address,
+            "p": purpose,
+            "d": domain,
+            "u": uri,
+            "b": client_binding,
+            "uid": user_id,
+            "n": nonce,
+            "iat": issued_at.isoformat(),
+            "exp": expires_at.isoformat(),
+        },
+        salt=WEB3_CHALLENGE_SIGNING_SALT,
+    )
+    return StatelessWeb3Challenge(
         chain=chain,
-        address=normalized_address,
         normalized_address=normalized_address,
         purpose=purpose,
         domain=domain,
+        uri=uri,
         client_binding=client_binding,
+        user_id=user_id,
         nonce=nonce,
-        message=message,
+        issued_at=issued_at,
         expires_at=expires_at,
+        message=message,
+    ), token
+
+
+def load_challenge(token):
+    if not isinstance(token, str) or not token:
+        raise ValidationError("Invalid web3 challenge")
+    try:
+        payload = signing.loads(
+            token,
+            salt=WEB3_CHALLENGE_SIGNING_SALT,
+            max_age=WEB3_CHALLENGE_TTL_SECONDS,
+        )
+    except signing.SignatureExpired as e:
+        raise ExpiredWeb3ChallengeError("Expired web3 challenge") from e
+    except signing.BadSignature as e:
+        raise ValidationError("Invalid web3 challenge") from e
+
+    try:
+        chain, normalized_address = normalize_web3_address(payload["c"], payload["a"])
+        purpose = payload["p"]
+        if purpose not in [Web3LoginChallenge.PURPOSE_LOGIN, Web3LoginChallenge.PURPOSE_LINK]:
+            raise ValidationError("Invalid web3 challenge")
+        domain = str(payload["d"])
+        uri = str(payload["u"])
+        client_binding = str(payload["b"])
+        user_id = payload["uid"]
+        nonce = str(payload["n"])
+        issued_at = datetime.fromisoformat(payload["iat"])
+        expires_at = datetime.fromisoformat(payload["exp"])
+    except (KeyError, TypeError, ValueError, ValidationError) as e:
+        raise ValidationError("Invalid web3 challenge") from e
+
+    if expires_at < timezone.now():
+        raise ExpiredWeb3ChallengeError("Expired web3 challenge")
+
+    message = build_challenge_message(
+        chain,
+        normalized_address,
+        purpose,
+        nonce,
+        domain=domain,
+        uri=uri,
+        issued_at=issued_at,
+        expires_at=expires_at,
+    )
+    return StatelessWeb3Challenge(
+        chain=chain,
+        normalized_address=normalized_address,
+        purpose=purpose,
+        domain=domain,
+        uri=uri,
+        client_binding=client_binding,
+        user_id=user_id,
+        nonce=nonce,
+        issued_at=issued_at,
+        expires_at=expires_at,
+        message=message,
     )
 
 

@@ -36,11 +36,12 @@ from .forms import (
 from .models import EmailVerification, Web3Address, Web3LoginChallenge
 from .tasks import send_confirm_email, send_reset_email
 from .web3 import (
+    ExpiredWeb3ChallengeError,
     admin_uses_web3,
     can_remove_web3_address,
     challenge_matches_request,
     create_challenge,
-    normalize_web3_address,
+    load_challenge,
     password_login_allowed,
     removable_web3_address_ids,
     validate_web3_request_origin,
@@ -95,7 +96,6 @@ def _web3_error(message, status=400):
 
 
 @require_POST
-@atomic_for_request_method
 def web3_challenge(request):
     try:
         domain, uri = validate_web3_request_origin(request)
@@ -112,23 +112,23 @@ def web3_challenge(request):
     if purpose == Web3LoginChallenge.PURPOSE_LINK and not request.user.is_authenticated:
         return _web3_error("Log in before linking a web3 address", status=403)
 
-    link_user = User.objects.get(pk=request.user.pk) if purpose == Web3LoginChallenge.PURPOSE_LINK else None
+    link_user_id = request.user.pk if purpose == Web3LoginChallenge.PURPOSE_LINK else None
     try:
-        challenge = create_challenge(
+        challenge, challenge_token = create_challenge(
             data.get("chain", ""),
             data.get("address", ""),
             purpose,
             domain=domain,
             uri=uri,
             client_binding=web3_client_binding(request),
-            user=link_user,
+            user_id=link_user_id,
         )
     except ValidationError as e:
         return _web3_error(str(e))
 
     return JsonResponse({
         "ok": True,
-        "challenge_id": str(challenge.id),
+        "challenge_id": challenge_token,
         "message": challenge.message,
     })
 
@@ -145,14 +145,12 @@ def web3_verify(request):
     except ValidationError as e:
         return _web3_error(str(e))
 
-    with durable_atomic():
-        try:
-            challenge = Web3LoginChallenge.objects.get(id=data.get("challenge_id"), used_at=None)
-        except (Web3LoginChallenge.DoesNotExist, ValidationError, ValueError):
-            return _web3_error("Invalid web3 challenge")
-
-    if challenge.expires_at < timezone.now():
+    try:
+        challenge = load_challenge(data.get("challenge_id"))
+    except ExpiredWeb3ChallengeError:
         return _web3_error("Expired web3 challenge")
+    except ValidationError:
+        return _web3_error("Invalid web3 challenge")
 
     if not challenge_matches_request(challenge, request, domain):
         return _web3_error("Web3 challenge does not match this session or origin", status=403)
@@ -160,45 +158,61 @@ def web3_verify(request):
     if not verify_challenge_signature(challenge, data.get("signature", "")):
         return _web3_error("Invalid web3 signature", status=403)
 
+    chain = challenge.chain
+    normalized_address = challenge.normalized_address
+
+    with durable_atomic():
+        if Web3LoginChallenge.objects.filter(nonce=challenge.nonce).exists():
+            return _web3_error("Invalid web3 challenge")
+        if not Web3Address.objects.filter(
+            chain=chain, normalized_address=normalized_address, is_allowed=True
+        ).exists():
+            return _web3_error("This web3 address is not allowed", status=403)
+
     unusable_password_hash = make_password(None)
 
     with immediate_atomic():
         now = timezone.now()
-        try:
-            locked_challenge = Web3LoginChallenge.objects.get(id=challenge.id, used_at=None)
-        except Web3LoginChallenge.DoesNotExist:
-            return _web3_error("Invalid web3 challenge")
+        Web3LoginChallenge.objects.filter(expires_at__lt=now).delete()
 
-        if locked_challenge.expires_at < now:
+        if challenge.expires_at < now:
             return _web3_error("Expired web3 challenge")
 
-        if not challenge_matches_request(locked_challenge, request, domain):
-            return _web3_error("Web3 challenge does not match this session or origin", status=403)
+        if Web3LoginChallenge.objects.filter(nonce=challenge.nonce).exists():
+            return _web3_error("Invalid web3 challenge")
 
         try:
-            chain, normalized_address = normalize_web3_address(
-                locked_challenge.chain, locked_challenge.normalized_address
-            )
             web3_address = Web3Address.objects.get(chain=chain, normalized_address=normalized_address, is_allowed=True)
-        except (ValidationError, Web3Address.DoesNotExist):
+        except Web3Address.DoesNotExist:
             return _web3_error("This web3 address is not allowed", status=403)
 
-        if locked_challenge.purpose == Web3LoginChallenge.PURPOSE_LINK:
+        if challenge.purpose == Web3LoginChallenge.PURPOSE_LINK:
             if not request.user.is_authenticated:
                 return _web3_error("Log in before linking a web3 address", status=403)
             current_user = User.objects.get(pk=request.user.pk)
-            if locked_challenge.user_id != current_user.id:
+            if challenge.user_id != current_user.id:
                 return _web3_error("Web3 challenge does not belong to this user", status=403)
             if not current_user.is_active or current_user.is_deactivated:
                 return _web3_error("This user is inactive", status=403)
             if web3_address.user_id is not None and web3_address.user_id != current_user.id:
                 return _web3_error("This web3 address is already linked", status=409)
 
+            Web3LoginChallenge.objects.create(
+                user=current_user,
+                chain=chain,
+                address=normalized_address,
+                normalized_address=normalized_address,
+                purpose=challenge.purpose,
+                domain=challenge.domain,
+                client_binding=challenge.client_binding,
+                nonce=challenge.nonce,
+                message=challenge.message,
+                expires_at=challenge.expires_at,
+                used_at=now,
+            )
             web3_address.user = current_user
             web3_address.address = normalized_address
             web3_address.save(update_fields=["user", "address", "updated_at"])
-            locked_challenge.used_at = now
-            locked_challenge.save(update_fields=["used_at"])
             return JsonResponse({"ok": True})
 
         user = web3_address.user
@@ -217,8 +231,19 @@ def web3_verify(request):
         if not user.is_active or user.is_deactivated:
             return _web3_error("This user is inactive", status=403)
 
-        locked_challenge.used_at = now
-        locked_challenge.save(update_fields=["used_at"])
+        Web3LoginChallenge.objects.create(
+            user=user,
+            chain=chain,
+            address=normalized_address,
+            normalized_address=normalized_address,
+            purpose=challenge.purpose,
+            domain=challenge.domain,
+            client_binding=challenge.client_binding,
+            nonce=challenge.nonce,
+            message=challenge.message,
+            expires_at=challenge.expires_at,
+            used_at=now,
+        )
         next_url = data.get("next") or reverse("home")
         if not is_safe_next_url(next_url, request):
             next_url = reverse("home")
