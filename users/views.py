@@ -37,13 +37,13 @@ from .models import EmailVerification, Web3Address, Web3LoginChallenge
 from .tasks import send_confirm_email, send_reset_email
 from .web3 import (
     ExpiredWeb3ChallengeError,
-    admin_uses_web3,
     can_remove_web3_address,
     challenge_matches_request,
     create_challenge,
     load_challenge,
     password_login_allowed,
     removable_web3_address_ids,
+    user_uses_web3,
     validate_web3_request_origin,
     verify_challenge_signature,
     web3_client_binding,
@@ -244,6 +244,7 @@ def web3_verify(request):
                     password=unusable_password_hash,
                     is_superuser=is_first_user,
                     is_staff=is_first_user,
+                    send_email_alerts=False,
                 )
                 user.save()
             elif not user.is_active or user.is_deactivated:
@@ -453,7 +454,7 @@ def request_reset_password(request):
             if not user.is_active or user.is_deactivated:
                 raise Http404("Cannot reset the password of an inactive account.")
 
-            if user.web3_addresses.filter(is_allowed=True).exists():
+            if user_uses_web3(user):
                 return render(request, "users/reset_password_email_sent.html", {"email": user.username})
 
             # We reuse email-verification tokens for password resets and initial password setup after invitations.
@@ -498,7 +499,7 @@ def reset_password(request, token=None):
             raise Http404("Password reset is disabled in web3-only mode.")
         if user.is_deactivated:
             raise Http404("This account has been deactivated.")
-        if admin_uses_web3(user):
+        if user_uses_web3(user):
             raise Http404("Password reset is disabled for this account.")
 
         next_url = request.POST.get("next", request.GET.get("next", reverse("home")))
@@ -560,7 +561,9 @@ def preferences(request):
         form = PreferencesForm(instance=user)
 
     web3_addresses = list(user.web3_addresses.all().order_by("chain", "address"))
-    password_change_allowed = user.has_usable_password() and not web3_only_mode(User)
+    password_change_allowed = (
+        user.has_usable_password() and not user_uses_web3(user) and not web3_only_mode(User)
+    )
 
     return render(request, 'users/preferences.html', {
         'form': form,
@@ -577,7 +580,7 @@ def preferences(request):
 def change_password(request):
     with durable_atomic():
         fresh_check = User.objects.get(pk=request.user.pk)
-        if not fresh_check.has_usable_password() or web3_only_mode(User):
+        if not fresh_check.has_usable_password() or user_uses_web3(fresh_check) or web3_only_mode(User):
             raise Http404("Password change is disabled.")
     user = request.user
     if request.method == 'POST':

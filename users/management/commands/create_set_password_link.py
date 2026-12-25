@@ -5,6 +5,7 @@ from django.urls import reverse
 from bugsink.app_settings import get_settings
 from bugsink.transaction import immediate_atomic
 from users.models import EmailVerification
+from users.web3 import user_uses_web3, web3_only_mode
 
 
 User = get_user_model()
@@ -25,6 +26,8 @@ class Command(BaseCommand):
 
             if user.is_deactivated:
                 raise CommandError("Reactivate or reinvite this user before creating a set-password link")
+            if user_uses_web3(user) or web3_only_mode(User):
+                raise CommandError("Password setup links are disabled for web3-authenticated accounts")
 
             verification = EmailVerification.objects.create(user=user, email=user.username)
         self.stdout.write(get_settings().BASE_URL + reverse("reset_password", kwargs={"token": verification.token}))

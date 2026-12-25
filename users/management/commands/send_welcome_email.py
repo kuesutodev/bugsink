@@ -4,6 +4,7 @@ from django.contrib.auth import get_user_model
 from bugsink.transaction import delay_on_commit, immediate_atomic
 from users.models import EmailVerification
 from users.tasks import send_welcome_email
+from users.web3 import user_uses_web3, web3_only_mode
 
 User = get_user_model()
 
@@ -24,6 +25,8 @@ class Command(BaseCommand):
 
             if user.is_deactivated:
                 raise CommandError("Reactivate or reinvite this user before sending a welcome email")
+            if user_uses_web3(user) or web3_only_mode(User):
+                raise CommandError("Welcome password links are disabled for web3-authenticated accounts")
 
             # copy/paste from views.py (excluding the comments)
             verification = EmailVerification.objects.create(user=user, email=user.username)

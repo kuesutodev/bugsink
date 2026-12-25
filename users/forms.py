@@ -17,7 +17,7 @@ from django.forms import ModelForm
 from django.utils.html import escape, mark_safe
 from django.utils.translation import gettext_lazy as _
 
-from .web3 import admin_uses_web3
+from .web3 import user_uses_web3
 
 
 TRUE_FALSE_CHOICES = (
@@ -32,10 +32,10 @@ User = get_user_model()
 class AuthenticationForm(BaseAuthenticationForm):
     def confirm_login_allowed(self, user):
         super().confirm_login_allowed(user)
-        if admin_uses_web3(user):
+        if user_uses_web3(user):
             raise ValidationError(
-                _("This admin account uses web3 login."),
-                code="admin_password_login_disabled",
+                _("This account uses web3 login."),
+                code="web3_password_login_disabled",
             )
 
 

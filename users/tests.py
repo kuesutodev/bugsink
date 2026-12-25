@@ -14,7 +14,7 @@ from nacl.signing import SigningKey
 
 from django.contrib.auth import get_user_model
 from django.core import mail
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.db import connection
 from django.db.migrations.loader import MigrationLoader
 from django.test import Client, override_settings as override_django_settings
@@ -977,3 +977,55 @@ class Web3AuthTestCase(TransactionTestCase):
         self.assertEqual(200, resp.status_code)
         self.assertNotContains(resp, "web3")
         self.assertFalse(EmailVerification.objects.filter(user=user).exists())
+
+    def test_non_superuser_web3_account_is_protected_after_email_edit_and_in_cli_commands(self):
+        admin = User.objects.create_superuser(
+            username="pwadmin@example.com", email="pwadmin@example.com", password="AdminPassword2026!"
+        )
+        Web3Address.objects.create(
+            chain="evm",
+            address=self.evm_account.address,
+            normalized_address=self.evm_account.address,
+            is_allowed=True,
+        )
+
+        # Auto-created non-superuser Web3 account defaults send_email_alerts to False.
+        self.client.get(reverse("login"))
+        challenge = self._post_json(
+            reverse("web3_challenge"),
+            {"chain": "evm", "address": self.evm_account.address, "purpose": "login"},
+        ).json()
+        sig = self.evm_account.sign_message(encode_defunct(text=challenge["message"]))
+        self.assertEqual(
+            200,
+            self._post_json(
+                reverse("web3_verify"), {"challenge_id": challenge["challenge_id"], "signature": sig.signature.hex()}
+            ).status_code,
+        )
+        member = User.objects.get(pk=self.client.session["_auth_user_id"])
+        self.assertFalse(member.is_superuser)
+        self.assertFalse(member.send_email_alerts)
+        self.client.logout()
+
+        # Admin assigns an email to the non-superuser Web3 account via user_edit.
+        self.client.force_login(admin)
+        self.assertEqual(
+            302,
+            self.client.post(
+                reverse("user_edit", kwargs={"user_pk": member.pk}),
+                {"username": "wallet-member@example.com"},
+            ).status_code,
+        )
+        self.client.logout()
+        member.refresh_from_db()
+
+        # Even before admin links Web3, this Web3-linked member cannot redeem reset tokens or CLI password links.
+        token = EmailVerification.objects.create(user=member, email=member.username)
+        self.assertEqual(
+            404,
+            self.client.get(reverse("reset_password", kwargs={"token": token.token})).status_code,
+        )
+        with self.assertRaises(CommandError):
+            call_command("create_set_password_link", member.username)
+        with self.assertRaises(CommandError):
+            call_command("send_welcome_email", email=member.email, reason="Test")

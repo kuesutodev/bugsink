@@ -363,8 +363,12 @@ def password_login_allowed(user_model):
     return not web3_only_mode(user_model)
 
 
+def user_uses_web3(user):
+    return user.web3_addresses.filter(is_allowed=True).exists()
+
+
 def admin_uses_web3(user):
-    return user.is_superuser and user.web3_addresses.filter(is_allowed=True).exists()
+    return user.is_superuser and user_uses_web3(user)
 
 
 def removable_web3_address_ids(web3_addresses):
