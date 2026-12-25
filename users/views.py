@@ -85,11 +85,19 @@ class BugsinkLoginView(LoginView):
         return context
 
 
+MAX_WEB3_JSON_BODY_BYTES = 16 * 1024
+
+
 def _json_body(request):
+    if len(request.body) > MAX_WEB3_JSON_BODY_BYTES:
+        raise ValidationError("JSON body too large")
     try:
-        return json.loads(request.body.decode("utf-8"))
+        data = json.loads(request.body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise ValidationError("Invalid JSON body") from e
+    if not isinstance(data, dict):
+        raise ValidationError("JSON body must be an object")
+    return data
 
 
 def _web3_error(message, status=400):
@@ -106,7 +114,7 @@ def web3_challenge(request):
     try:
         data = _json_body(request)
     except ValidationError as e:
-        return _web3_error(str(e))
+        return _web3_error(e.message)
     purpose = data.get("purpose", Web3LoginChallenge.PURPOSE_LOGIN)
     if purpose not in [Web3LoginChallenge.PURPOSE_LOGIN, Web3LoginChallenge.PURPOSE_LINK]:
         return _web3_error("Unknown web3 challenge purpose")
@@ -125,7 +133,7 @@ def web3_challenge(request):
             user_id=link_user_id,
         )
     except ValidationError as e:
-        return _web3_error(str(e))
+        return _web3_error(e.message)
 
     return JsonResponse({
         "ok": True,
@@ -144,7 +152,11 @@ def web3_verify(request):
     try:
         data = _json_body(request)
     except ValidationError as e:
-        return _web3_error(str(e))
+        return _web3_error(e.message)
+
+    next_raw = data.get("next")
+    if next_raw is not None and not isinstance(next_raw, str):
+        return _web3_error("Invalid next redirect URL")
 
     try:
         challenge = load_challenge(data.get("challenge_id"))
@@ -256,7 +268,7 @@ def web3_verify(request):
             expires_at=challenge.expires_at,
             used_at=now,
         )
-        next_url = data.get("next") or reverse("home")
+        next_url = next_raw or reverse("home")
         if not is_safe_next_url(next_url, request):
             next_url = reverse("home")
 

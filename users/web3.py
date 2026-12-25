@@ -31,8 +31,13 @@ from django.utils.crypto import constant_time_compare
 
 
 def normalize_web3_address(chain, address):
-    chain = str(chain).lower().strip()
-    address = str(address).strip()
+    if not isinstance(chain, str) or not isinstance(address, str):
+        raise ValidationError("Invalid web3 address")
+
+    chain = chain.lower().strip()
+    address = address.strip()
+    if not address or len(address) > MAX_WEB3_ADDRESS_LENGTH:
+        raise ValidationError("Invalid web3 address")
 
     if chain == Web3Address.CHAIN_EVM:
         if not is_address(address):
@@ -40,6 +45,8 @@ def normalize_web3_address(chain, address):
         return chain, to_checksum_address(address)
 
     if chain == Web3Address.CHAIN_SOL:
+        if len(address) > 64:
+            raise ValidationError("Invalid Solana address")
         try:
             decoded = base58.b58decode(address)
         except ValueError as e:
@@ -168,6 +175,9 @@ def challenge_matches_request(challenge, request, domain):
 
 WEB3_CHALLENGE_TTL_SECONDS = 300
 WEB3_CHALLENGE_SIGNING_SALT = "users.web3.challenge"
+MAX_WEB3_ADDRESS_LENGTH = 128
+MAX_WEB3_SIGNATURE_LENGTH = 256
+MAX_WEB3_TOKEN_LENGTH = 4096
 
 
 class ExpiredWeb3ChallengeError(ValidationError):
@@ -251,7 +261,7 @@ def create_challenge(chain, address, purpose, *, domain, uri, client_binding="",
 
 
 def load_challenge(token):
-    if not isinstance(token, str) or not token:
+    if not isinstance(token, str) or not token or len(token) > MAX_WEB3_TOKEN_LENGTH:
         raise ValidationError("Invalid web3 challenge")
     try:
         payload = signing.loads(
@@ -308,6 +318,12 @@ def load_challenge(token):
 
 
 def verify_challenge_signature(challenge, signature):
+    if not isinstance(signature, str):
+        return False
+    signature = signature.strip()
+    if not signature or len(signature) > MAX_WEB3_SIGNATURE_LENGTH:
+        return False
+
     if challenge.chain == Web3Address.CHAIN_EVM:
         try:
             recovered = Account.recover_message(encode_defunct(text=challenge.message), signature=signature)
@@ -322,6 +338,8 @@ def verify_challenge_signature(challenge, signature):
                 raw_signature = base64.b64decode(signature, validate=True)
             except (binascii.Error, ValueError):
                 raw_signature = base58.b58decode(signature)
+            if len(raw_signature) != 64:
+                return False
             VerifyKey(public_key).verify(challenge.message.encode("utf-8"), raw_signature)
             return True
         except (BadSignatureError, ValueError):

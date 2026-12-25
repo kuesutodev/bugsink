@@ -915,3 +915,48 @@ class Web3AuthTestCase(TransactionTestCase):
         Web3Address.objects.filter(user=pw_admin).update(is_allowed=False)
         self.client.logout()
         self.assertContains(self.client.get(reverse("login")), 'name="username"')
+
+    def test_malformed_json_types_and_oversized_inputs_are_rejected_without_500s(self):
+        self.client.get(reverse("login"))
+        for bad_payload in ["[]", "null", "123", '"hello"']:
+            for url_name in ["web3_challenge", "web3_verify"]:
+                resp = self.client.post(reverse(url_name), data=bad_payload, content_type="application/json")
+                self.assertEqual(400, resp.status_code)
+
+        # Oversized body and oversized Solana base58 address are rejected before base58 decoding.
+        huge = self.client.post(
+            reverse("web3_challenge"),
+            data=json.dumps({"chain": "sol", "address": "1" * 20000}),
+            content_type="application/json",
+        )
+        self.assertEqual(400, huge.status_code)
+
+        non_str_addr = self._post_json(
+            reverse("web3_challenge"), {"chain": "sol", "address": None, "purpose": "login"}
+        )
+        self.assertEqual(400, non_str_addr.status_code)
+
+        sol_challenge = self._post_json(
+            reverse("web3_challenge"), {"chain": "sol", "address": self.sol_address, "purpose": "login"}
+        ).json()
+        for bad_sig in [None, 123, [], "1" * 1000]:
+            resp = self._post_json(
+                reverse("web3_verify"),
+                {"challenge_id": sol_challenge["challenge_id"], "signature": bad_sig},
+            )
+            self.assertEqual(403, resp.status_code)
+
+        Web3Address.objects.create(
+            chain="sol",
+            address=self.sol_address,
+            normalized_address=self.sol_address,
+            is_allowed=True,
+        )
+        valid_sig = base64.b64encode(
+            self.sol_key.sign(sol_challenge["message"].encode("utf-8")).signature
+        ).decode("ascii")
+        bad_next = self._post_json(
+            reverse("web3_verify"),
+            {"challenge_id": sol_challenge["challenge_id"], "signature": valid_sig, "next": 12345},
+        )
+        self.assertEqual(400, bad_next.status_code)
