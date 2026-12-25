@@ -138,10 +138,19 @@ class Web3LoginChallenge(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="web3_challenges",
+    )
     chain = models.CharField(max_length=10, choices=Web3Address.CHAIN_CHOICES)
     address = models.CharField(max_length=128)
     normalized_address = models.CharField(max_length=128)
     purpose = models.CharField(max_length=10, choices=PURPOSE_CHOICES)
+    domain = models.CharField(max_length=255, default="")
+    client_binding = models.CharField(max_length=64, default="")
     nonce = models.CharField(max_length=64, default=secrets.token_urlsafe)
     message = models.TextField()
     created_at = models.DateTimeField(auto_now_add=True)

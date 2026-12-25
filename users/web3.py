@@ -1,7 +1,9 @@
 import base64
 import binascii
-import os
 from datetime import timedelta
+import hashlib
+import os
+from urllib.parse import urlsplit
 
 import base58
 from eth_account import Account
@@ -13,6 +15,7 @@ from nacl.signing import VerifyKey
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare
 
 from bugsink.transaction import immediate_atomic
 
@@ -108,29 +111,72 @@ def sync_web3_allowlist(path=None):
     return len(seen)
 
 
-def build_challenge_message(chain, address, purpose, nonce):
+def validate_web3_request_origin(request):
+    domain = request.get_host()
+    uri = f"{request.scheme}://{domain}"
+    origin = request.META.get("HTTP_ORIGIN")
+    if origin:
+        parsed = urlsplit(origin)
+        if parsed.scheme != request.scheme or parsed.netloc != domain:
+            raise ValidationError("Cross-origin web3 request rejected")
+    return domain, uri
+
+
+def web3_client_binding(request):
+    csrf_secret = request.META.get("CSRF_COOKIE", "")
+    session_part = (request.session.session_key or "") if request.user.is_authenticated else ""
+    raw = f"{csrf_secret}:{session_part}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def challenge_matches_request(challenge, request, domain):
+    if challenge.domain != domain:
+        return False
+    return constant_time_compare(challenge.client_binding, web3_client_binding(request))
+
+
+def build_challenge_message(chain, address, purpose, nonce, *, domain, uri, issued_at=None, expires_at=None):
+    issued_at = issued_at or timezone.now()
+    expires_at = expires_at or (issued_at + timedelta(minutes=5))
     return "\n".join([
         "Bugsink web3 authentication",
+        f"Domain: {domain}",
+        f"URI: {uri}",
         f"Action: {purpose}",
         f"Chain: {chain}",
         f"Address: {address}",
         f"Nonce: {nonce}",
-        f"Issued At: {timezone.now().isoformat()}",
+        f"Issued At: {issued_at.isoformat()}",
+        f"Expires At: {expires_at.isoformat()}",
     ])
 
 
-def create_challenge(chain, address, purpose):
+def create_challenge(chain, address, purpose, *, domain, uri, client_binding="", user=None):
     chain, normalized_address = normalize_web3_address(chain, address)
     nonce = Web3LoginChallenge._meta.get_field("nonce").get_default()
-    message = build_challenge_message(chain, normalized_address, purpose, nonce)
+    issued_at = timezone.now()
+    expires_at = issued_at + timedelta(minutes=5)
+    message = build_challenge_message(
+        chain,
+        normalized_address,
+        purpose,
+        nonce,
+        domain=domain,
+        uri=uri,
+        issued_at=issued_at,
+        expires_at=expires_at,
+    )
     return Web3LoginChallenge.objects.create(
+        user=user,
         chain=chain,
         address=normalized_address,
         normalized_address=normalized_address,
         purpose=purpose,
+        domain=domain,
+        client_binding=client_binding,
         nonce=nonce,
         message=message,
-        expires_at=timezone.now() + timedelta(minutes=5),
+        expires_at=expires_at,
     )
 
 

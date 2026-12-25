@@ -659,3 +659,66 @@ class Web3AuthTestCase(TransactionTestCase):
             reverse("login"), {"username": admin.username, "password": "AdminPassword2026!"}
         )
         self.assertEqual(403, pw_attempt.status_code)
+
+    def test_challenge_enforces_domain_origin_client_and_user_binding(self):
+        Web3Address.objects.create(
+            chain="evm",
+            address=self.evm_account.address,
+            normalized_address=self.evm_account.address,
+            is_allowed=True,
+        )
+
+        # Cross-origin challenge request is rejected.
+        cross_origin = self.client.post(
+            reverse("web3_challenge"),
+            data=json.dumps({"chain": "evm", "address": self.evm_account.address, "purpose": "login"}),
+            content_type="application/json",
+            HTTP_ORIGIN="https://evil.example",
+        )
+        self.assertEqual(403, cross_origin.status_code)
+
+        # Visit login first so a real CSRF cookie is issued to self.client.
+        self.client.get(reverse("login"))
+        challenge_data = self._post_json(
+            reverse("web3_challenge"),
+            {"chain": "evm", "address": self.evm_account.address, "purpose": "login"},
+        ).json()
+        self.assertIn("Domain: testserver", challenge_data["message"])
+        self.assertIn("URI: http://testserver", challenge_data["message"])
+        signed = self.evm_account.sign_message(encode_defunct(text=challenge_data["message"]))
+
+        # Cross-host verification is rejected even when ALLOWED_HOSTS permits multiple hosts (or '*').
+        with override_django_settings(ALLOWED_HOSTS=["testserver", "phish.example"]):
+            wrong_host = self.client.post(
+                reverse("web3_verify"),
+                data=json.dumps({"challenge_id": challenge_data["challenge_id"], "signature": signed.signature.hex()}),
+                content_type="application/json",
+                HTTP_HOST="phish.example",
+            )
+        self.assertEqual(403, wrong_host.status_code)
+
+        # Different client (different CSRF cookie binding) cannot redeem challenge.
+        attacker_client = Client()
+        attacker_client.get(reverse("login"))
+        hijack_resp = attacker_client.post(
+            reverse("web3_verify"),
+            data=json.dumps({"challenge_id": challenge_data["challenge_id"], "signature": signed.signature.hex()}),
+            content_type="application/json",
+        )
+        self.assertEqual(403, hijack_resp.status_code)
+
+        # Link challenge bound to user A cannot be redeemed by user B.
+        user_a = User.objects.create_user(username="a@example.com", password="PasswordA2026!")
+        user_b = User.objects.create_user(username="b@example.com", password="PasswordB2026!")
+        self.client.force_login(user_a)
+        link_challenge = self._post_json(
+            reverse("web3_challenge"),
+            {"chain": "evm", "address": self.evm_account.address, "purpose": "link"},
+        ).json()
+        link_sig = self.evm_account.sign_message(encode_defunct(text=link_challenge["message"]))
+        self.client.force_login(user_b)
+        cross_user = self._post_json(
+            reverse("web3_verify"),
+            {"challenge_id": link_challenge["challenge_id"], "signature": link_sig.signature.hex()},
+        )
+        self.assertEqual(403, cross_user.status_code)
