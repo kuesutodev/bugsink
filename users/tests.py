@@ -824,3 +824,94 @@ class Web3AuthTestCase(TransactionTestCase):
             content_type="application/json",
         )
         self.assertEqual(400, nonce_replay.status_code)
+
+    def test_web3_only_mode_disables_all_password_flows_and_prevents_revoked_admin_deadlock(self):
+        second_evm = Account.create()
+        Web3Address.objects.create(
+            chain="evm",
+            address=self.evm_account.address,
+            normalized_address=self.evm_account.address,
+            is_allowed=True,
+        )
+        Web3Address.objects.create(
+            chain="evm",
+            address=second_evm.address,
+            normalized_address=second_evm.address,
+            is_allowed=True,
+        )
+
+        # First Web3 login on an empty DB bootstraps a superuser and enables Web3-only mode.
+        self.client.get(reverse("login"))
+        c1 = self._post_json(
+            reverse("web3_challenge"),
+            {"chain": "evm", "address": self.evm_account.address, "purpose": "login"},
+        ).json()
+        s1 = self.evm_account.sign_message(encode_defunct(text=c1["message"]))
+        self.assertEqual(
+            200,
+            self._post_json(
+                reverse("web3_verify"), {"challenge_id": c1["challenge_id"], "signature": s1.signature.hex()}
+            ).status_code,
+        )
+        first_user = User.objects.get(pk=self.client.session["_auth_user_id"])
+        self.assertTrue(first_user.is_superuser)
+        self.assertNotContains(self.client.get(reverse("preferences")), reverse("change_password"))
+        self.assertEqual(404, self.client.get(reverse("change_password")).status_code)
+
+        # Second allowlisted wallet auto-creates a regular non-superuser account.
+        self.client.logout()
+        self.client.get(reverse("login"))
+        c2 = self._post_json(
+            reverse("web3_challenge"),
+            {"chain": "evm", "address": second_evm.address, "purpose": "login"},
+        ).json()
+        s2 = second_evm.sign_message(encode_defunct(text=c2["message"]))
+        self.assertEqual(
+            200,
+            self._post_json(
+                reverse("web3_verify"), {"challenge_id": c2["challenge_id"], "signature": s2.signature.hex()}
+            ).status_code,
+        )
+        second_user = User.objects.get(pk=self.client.session["_auth_user_id"])
+        self.assertFalse(second_user.is_superuser)
+
+        # While Web3-only mode is active, signup, request_reset_password, and reset_password are all blocked.
+        member = User.objects.create_user(username="member@example.com", email="member@example.com", password="Pw1!")
+        verification = EmailVerification.objects.create(user=member, email=member.email)
+        get_settings()
+        with override_settings(USER_REGISTRATION=CB_ANYBODY):
+            self.assertEqual(404, self.client.get(reverse("signup")).status_code)
+        self.assertEqual(404, self.client.get(reverse("request_reset_password")).status_code)
+        self.assertEqual(
+            404, self.client.get(reverse("reset_password", kwargs={"token": verification.token})).status_code
+        )
+
+        # Linking Web3 to a password superuser clears usable password while keeping current session active.
+        first_user.deactivate()
+        pw_admin = User.objects.create_superuser(
+            username="pwadmin@example.com", email="pwadmin@example.com", password="AdminPassword2026!"
+        )
+        Web3Address.objects.create(
+            chain="sol",
+            address=self.sol_address,
+            normalized_address=self.sol_address,
+            is_allowed=True,
+        )
+        self.client.force_login(pw_admin)
+        link_c = self._post_json(
+            reverse("web3_challenge"), {"chain": "sol", "address": self.sol_address, "purpose": "link"}
+        ).json()
+        sol_sig = base64.b64encode(self.sol_key.sign(link_c["message"].encode("utf-8")).signature).decode("ascii")
+        self.assertEqual(
+            200,
+            self._post_json(reverse("web3_verify"), {"challenge_id": link_c["challenge_id"], "signature": sol_sig})
+            .status_code,
+        )
+        pw_admin.refresh_from_db()
+        self.assertFalse(pw_admin.has_usable_password())
+        self.assertEqual(200, self.client.get(reverse("preferences")).status_code)
+
+        # If admin's sole wallet is marked is_allowed=False, Web3-only lock does not deadlock recovery.
+        Web3Address.objects.filter(user=pw_admin).update(is_allowed=False)
+        self.client.logout()
+        self.assertContains(self.client.get(reverse("login")), 'name="username"')

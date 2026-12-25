@@ -34,9 +34,11 @@
         <button name="action" value="preferences" class="font-bold text-slate-800 dark:text-slate-100 border-slate-500 dark:border-slate-400 pl-4 pr-4 pb-2 pt-2 border-2 bg-cyan-200 dark:bg-cyan-700 hover:bg-cyan-400 dark:hover:bg-cyan-600 active:ring-3 rounded-md">{% translate "Save" %}</button>
         </form>
 
+        {% if password_change_allowed %}
         <div class="mt-8 text-sm">
             <a href="{% url 'change_password' %}" class="text-cyan-500 dark:text-cyan-300 font-bold">{% translate "Change password" %}</a>
         </div>
+        {% endif %}
 
         <div class="mt-10 border-t border-slate-200 dark:border-slate-700 pt-6">
             <h2 class="text-2xl my-4 font-bold">{% translate "Web3 Login" %}</h2>

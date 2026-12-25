@@ -23,6 +23,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from bsmain.models import AuthToken
+from bugsink.app_settings import get_settings
 from bugsink.transaction import immediate_atomic
 
 from .models import Web3Address, Web3LoginChallenge
@@ -329,13 +330,23 @@ def verify_challenge_signature(challenge, signature):
     return False
 
 
+def web3_only_mode(user_model):
+    if get_settings().WEB3_ONLY_AUTH:
+        return True
+    return user_model.objects.filter(
+        is_active=True,
+        is_deactivated=False,
+        is_superuser=True,
+        web3_addresses__is_allowed=True,
+    ).exists()
+
+
 def password_login_allowed(user_model):
-    admins = user_model.objects.filter(is_active=True, is_deactivated=False, is_superuser=True)
-    return not admins.exists() or admins.exclude(web3_addresses__isnull=False).exists()
+    return not web3_only_mode(user_model)
 
 
 def admin_uses_web3(user):
-    return user.is_superuser and user.web3_addresses.exists()
+    return user.is_superuser and user.web3_addresses.filter(is_allowed=True).exists()
 
 
 def removable_web3_address_ids(web3_addresses):

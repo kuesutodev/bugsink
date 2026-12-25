@@ -47,6 +47,7 @@ from .web3 import (
     validate_web3_request_origin,
     verify_challenge_signature,
     web3_client_binding,
+    web3_only_mode,
 )
 
 
@@ -213,6 +214,11 @@ def web3_verify(request):
             web3_address.user = current_user
             web3_address.address = normalized_address
             web3_address.save(update_fields=["user", "address", "updated_at"])
+            if current_user.has_usable_password():
+                current_user.password = unusable_password_hash
+                current_user.save(update_fields=["password"])
+                current_user.emailverification_set.all().delete()
+                update_session_auth_hash(request, current_user)
             return JsonResponse({"ok": True})
 
         user = web3_address.user
@@ -220,7 +226,13 @@ def web3_verify(request):
             username = web3_username(chain, normalized_address)
             user = User.objects.filter(username=username).first()
             if user is None:
-                user = User(username=username, password=unusable_password_hash)
+                is_first_user = not User.objects.exists()
+                user = User(
+                    username=username,
+                    password=unusable_password_hash,
+                    is_superuser=is_first_user,
+                    is_staff=is_first_user,
+                )
                 user.save()
             elif not user.is_active or user.is_deactivated:
                 return _web3_error("This user is inactive", status=403)
@@ -326,7 +338,7 @@ def user_edit(request, user_pk):
 
 @sensitive_post_parameters("password1", "password2")
 def signup(request):
-    if get_settings().USER_REGISTRATION != CB_ANYBODY:
+    if get_settings().USER_REGISTRATION != CB_ANYBODY or web3_only_mode(User):
         raise Http404("User self-registration is not allowed.")
 
     password_hash = None
@@ -418,6 +430,8 @@ def resend_confirmation(request):
 def request_reset_password(request):
     # something like this exists in Django too; copy-paste-modify from the other views was more simple than thoroughly
     # understanding the Django implementation and hooking into it.
+    if web3_only_mode(User):
+        raise Http404("Password reset is disabled in web3-only mode.")
 
     if request.method == 'POST':
         form = RequestPasswordResetForm(request.POST)
@@ -465,6 +479,8 @@ def reset_password(request, token=None):
             raise Http404("Invalid or expired token")
 
         user = verification.user
+        if web3_only_mode(User):
+            raise Http404("Password reset is disabled in web3-only mode.")
         if user.is_deactivated:
             raise Http404("This account has been deactivated.")
         if admin_uses_web3(user):
@@ -529,9 +545,11 @@ def preferences(request):
         form = PreferencesForm(instance=user)
 
     web3_addresses = list(user.web3_addresses.all().order_by("chain", "address"))
+    password_change_allowed = user.has_usable_password() and not web3_only_mode(User)
 
     return render(request, 'users/preferences.html', {
         'form': form,
+        'password_change_allowed': password_change_allowed,
         'web3_addresses': web3_addresses,
         'removable_web3_address_ids': removable_web3_address_ids(web3_addresses),
     })
@@ -542,6 +560,10 @@ def preferences(request):
 # not security-critical because we simply get a failure on request.user if this wasn't there, but still the right thing.
 @login_required
 def change_password(request):
+    with durable_atomic():
+        fresh_check = User.objects.get(pk=request.user.pk)
+        if not fresh_check.has_usable_password() or web3_only_mode(User):
+            raise Http404("Password change is disabled.")
     user = request.user
     if request.method == 'POST':
         form = PasswordChangeForm(user, request.POST)
